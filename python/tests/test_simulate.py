@@ -171,10 +171,10 @@ def test_main_wires_terrain_scan_options(monkeypatch, enabled):
     if enabled:
         scanner = captured['terrain_scanner']
         scan = scanner.scan(mujoco.MjData(captured['model']))
-        assert scan.heights.shape == (3, 2)
+        assert scan.heights.shape == (2, 3)
         np.testing.assert_allclose(scan.heights, 0)
-        np.testing.assert_allclose(scan.x, [[-.2, -.2], [0, 0], [.2, .2]])
-        np.testing.assert_allclose(scan.y, [[-.15, .15]] * 3)
+        np.testing.assert_allclose(scan.x, [[-.2, 0, .2]] * 2)
+        np.testing.assert_allclose(scan.y, [[-.15] * 3, [.15] * 3])
         assert scan.ray_start_height == 2
         assert scanner.max_distance == 4
         assert captured['terrain_scan_decimation'] == 5
