@@ -126,7 +126,8 @@ def test_simulator_publishes_new_scans_only_when_ros_enabled(monkeypatch, ros, e
             assert published[0].header.frame_id == 'pelvis'
             stamp = published[0].header.stamp
             assert stamp.sec * 1_000_000_000 + stamp.nanosec == round(sim.data.time * 1e9)
-            assert (published[0].height, published[0].width) == (3, 2)
+            # shape=(3, 2) is 3 forward x 2 lateral: rows are lateral (Isaac order).
+            assert (published[0].height, published[0].width) == (2, 3)
         sim.step()
         sim.post_step()
         if ros and enabled:
