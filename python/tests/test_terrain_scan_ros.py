@@ -43,8 +43,8 @@ def test_cloud_full_body_frame_and_scan_pose_snapshot():
     cloud = pointcloud_from_scan(scan, 'pelvis')
     assert cloud.header.frame_id == 'pelvis'
     assert cloud.header.stamp.sec == 2 and cloud.header.stamp.nanosec == 250_000_000
-    assert (cloud.height, cloud.width) == (3, 2)
-    assert cloud.point_step == 12 and cloud.row_step == 24
+    assert (cloud.height, cloud.width) == (2, 3)
+    assert cloud.point_step == 12 and cloud.row_step == 36
     assert len(cloud.data) == 72 and cloud.is_dense
     assert [(f.name, f.offset, f.datatype, f.count) for f in cloud.fields] == [
         ('x', 0, PointField.FLOAT32, 1),
@@ -67,7 +67,7 @@ def test_cloud_misses_keep_matrix_positions_and_stamp_rounding():
     cloud = pointcloud_from_scan(scan, 'pelvis')
     xyz = points(cloud)
     assert not cloud.is_dense
-    assert (cloud.height, cloud.width) == (2, 3)
+    assert (cloud.height, cloud.width) == (3, 2)
     assert np.isnan(xyz[0, 1]).all()
     assert np.isfinite(xyz[1]).all()
     assert cloud.header.stamp.sec == 2 and cloud.header.stamp.nanosec == 0

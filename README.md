@@ -498,8 +498,11 @@ dimensions straddle it symmetrically. Rays start at the body's world Z plus
 `z_offset`, point along world −Z, and stop at `max_distance`. Choose the start
 height above the terrain of interest. The first surface below that height wins.
 
-`scan.heights` contains world Z in meters, indexed `[forward_index, lateral_index]`.
-`scan.x` and `scan.y` are N×M arrays giving each ray's world coordinates (including
+`scan.heights` contains world Z in meters as an M×N array indexed
+`[lateral_index, forward_index]`. This is Isaac Lab's ray order
+(`GridPatternCfg`, default `ordering="xy"`): `scan.heights.ravel()` lists the rays
+with the forward index varying fastest, as an Isaac-trained policy expects.
+`scan.x` and `scan.y` are M×N arrays giving each ray's world coordinates (including
 at missed rays); `scan.center`,
 `scan.ray_start_height`, and `scan.time` record the observation pose and simulation
 time. Misses have a NaN height, `scan.valid == False`, and `scan.geom_ids == -1`.
@@ -525,8 +528,9 @@ The cloud's `frame_id` is the scan body name, which should match the robot root
 link's ROS frame (for example `pelvis`). XYZ coordinates use that body's full
 local frame, including roll and pitch, captured when the scan was acquired.
 The header stamp uses MuJoCo simulation time. Consumers using TF should use the
-same simulation time base. The organized cloud has `height=N`, `width=M`, and
-FLOAT32 `x`, `y`, `z` fields, in forward/lateral matrix order. Missed rays retain
+same simulation time base. The organized cloud has `height=M`, `width=N`, and
+FLOAT32 `x`, `y`, `z` fields, in the same order as `scan.heights` (Isaac Lab's
+ray order). Missed rays retain
 their slots as NaN XYZ points; `is_dense` is false if any point is invalid.
 ROS environments need `sensor_msgs` and `sensor_msgs_py` installed.
 
