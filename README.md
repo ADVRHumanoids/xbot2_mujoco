@@ -444,6 +444,7 @@ reply. Start the simulator with remote control enabled as shown below, then run
 | `torque-limits` | `JOINT... --limit VALUE [--exact]` | Set a non-negative symmetric net actuator limit in Nm for hinges or N for slides. Zero disables output. Joint selectors are full-name regex by default. |
 | `actuator-delay` | `--seconds SEC` | Set the uniform XBot2 command delay in non-negative simulation seconds. Zero disables it. Pending commands keep their deadlines. |
 | `velocity-noise` | `JOINT... --stddev VALUE [--exact]` | Add independent Gaussian noise to joint velocity feedback sent to XBot2. Standard deviation is in rad/s for hinges and m/s for slides; zero disables it. Joint selectors are full-name regex by default. |
+| `pose` | `BODY --position X Y Z [--quaternion W X Y Z] [--linear-velocity X Y Z] [--angular-velocity X Y Z]` | Place a body moved by a single free joint (an object, or a floating robot base) at a world pose in meters, with world-frame velocities in m/s and rad/s. The orientation defaults to identity and is normalized, the velocities default to zero. Joint positions, controls and simulation time are unchanged. JSON command `set_body_pose`. |
 | `restore` | None | Restore API-managed startup properties and actuator delay, clear velocity feedback noise, remove payloads, cancel wrenches, and clear all applied forces without resetting simulation state. |
 
 Body selectors use exact names by default; `--regex` enables Python regular

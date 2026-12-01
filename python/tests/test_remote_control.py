@@ -61,6 +61,64 @@ def remote_server():
         server.close()
 
 
+def test_set_body_pose_places_free_body_with_world_velocities(remote_server):
+    model, data = remote_server.model, remote_server.data
+    data.qvel[:] = 1.0
+    quaternion = [np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4)]  # 90 degrees about z
+    result = remote_server.handle_request({
+        "command": "set_body_pose",
+        "body": "box",
+        "position": [1.0, -2.0, 0.5],
+        "quaternion": [2 * value for value in quaternion],
+        "linear_velocity": [0.1, 0.2, 0.3],
+        "angular_velocity": [1.0, 0.0, 0.0],
+    })
+
+    assert result["body"] == "box"
+    np.testing.assert_allclose(result["quaternion"], quaternion)
+    np.testing.assert_allclose(data.qpos[3:7], quaternion)
+    np.testing.assert_allclose(data.xpos[model.body("box").id], [1.0, -2.0, 0.5])
+    # Kinematics are updated: the child follows the rotated body.
+    np.testing.assert_allclose(data.xpos[model.body("child").id], [1.0, -2.0, 0.7])
+    np.testing.assert_allclose(data.qvel[:3], [0.1, 0.2, 0.3])
+    # World x is the body's -y after the rotation.
+    np.testing.assert_allclose(data.qvel[3:6], [0.0, -1.0, 0.0], atol=1e-12)
+
+
+def test_set_body_pose_defaults_to_identity_at_rest(remote_server):
+    data = remote_server.data
+    data.qpos[3:7] = [0.0, 1.0, 0.0, 0.0]
+    data.qvel[:] = 1.0
+    remote_server.handle_request({"command": "set_body_pose", "body": "box", "position": [0.0, 0.0, 1.0]})
+    np.testing.assert_array_equal(data.qpos, [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(data.qvel, np.zeros(6))
+
+
+@pytest.mark.parametrize("overrides, code", [
+    ({"body": "child"}, "invalid_parameter"),
+    ({"body": "empty"}, "invalid_parameter"),
+    ({"body": "world"}, "invalid_parameter"),
+    ({"body": "missing"}, "unknown_body"),
+    ({"body": 3}, "invalid_parameter"),
+    ({"position": [0.0, 0.0]}, "invalid_parameter"),
+    ({"quaternion": [0.0, 0.0, 0.0, 0.0]}, "invalid_parameter"),
+    ({"linear_velocity": [0.0, float("nan"), 0.0]}, "invalid_parameter"),
+    ({"angular_velocity": [0.0, 0.0]}, "invalid_parameter"),
+])
+def test_set_body_pose_rejects_invalid_requests_without_mutation(remote_server, overrides, code):
+    data = remote_server.data
+    data.qpos[:3] = [0.3, 0.2, 0.1]
+    data.qvel[:] = 0.5
+    qpos, qvel = data.qpos.copy(), data.qvel.copy()
+    with pytest.raises(CommandError) as error:
+        remote_server.handle_request({
+            "command": "set_body_pose", "body": "box", "position": [1.0, 2.0, 3.0], **overrides,
+        })
+    assert error.value.code == code
+    np.testing.assert_array_equal(data.qpos, qpos)
+    np.testing.assert_array_equal(data.qvel, qvel)
+
+
 def test_set_contact_parameters_updates_direct_geoms(remote_server):
     result = remote_server.handle_request({
         "command": "set_contact_parameters",

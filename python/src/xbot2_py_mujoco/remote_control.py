@@ -172,6 +172,8 @@ class RemoteControlServer:
             return self._set_actuator_delay(request)
         if command == "set_velocity_feedback_noise":
             return self._set_velocity_feedback_noise(request)
+        if command == "set_body_pose":
+            return self._set_body_pose(request)
         if command == "restore":
             return self._restore()
         raise CommandError("unknown_command", f"Unknown command: {command!r}")
@@ -384,6 +386,47 @@ class RemoteControlServer:
         if self._constant_data is None:
             self._constant_data = mujoco.MjData(self.model)
         mujoco.mj_setConst(self.model, self._constant_data)
+
+    def _set_body_pose(self, request: dict[str, Any]) -> dict[str, Any]:
+        body = request.get("body")
+        if not isinstance(body, str) or not body:
+            raise CommandError("invalid_parameter", "'body' must be a non-empty string")
+        names, body_ids = self._resolve_names([body], "body", False)
+        body_id = body_ids[0]
+        joint_id = int(self.model.body_jntadr[body_id])
+        if (int(self.model.body_jntnum[body_id]) != 1
+                or int(self.model.jnt_type[joint_id]) != int(mujoco.mjtJoint.mjJNT_FREE)):
+            raise CommandError("invalid_parameter", f"Body {body!r} is not moved by a single free joint")
+        position = self._vector(request.get("position"), "position", 3)
+        quaternion = np.asarray(
+            self._vector(request.get("quaternion", [1.0, 0.0, 0.0, 0.0]), "quaternion", 4))
+        norm = float(np.linalg.norm(quaternion))
+        if norm < 1e-9:
+            raise CommandError("invalid_parameter", "'quaternion' must have a nonzero norm")
+        quaternion /= norm
+        linear_velocity = self._vector(
+            request.get("linear_velocity", [0.0, 0.0, 0.0]), "linear_velocity", 3)
+        angular_velocity = np.asarray(self._vector(
+            request.get("angular_velocity", [0.0, 0.0, 0.0]), "angular_velocity", 3))
+
+        rotation = np.empty(9)
+        mujoco.mju_quat2Mat(rotation, quaternion)
+        qpos_start = int(self.model.jnt_qposadr[joint_id])
+        dof_start = int(self.model.jnt_dofadr[joint_id])
+        self.data.qpos[qpos_start:qpos_start + 3] = position
+        self.data.qpos[qpos_start + 3:qpos_start + 7] = quaternion
+        # A free joint's linear velocity is in the world frame, its angular
+        # velocity in the body frame.
+        self.data.qvel[dof_start:dof_start + 3] = linear_velocity
+        self.data.qvel[dof_start + 3:dof_start + 6] = rotation.reshape(3, 3).T @ angular_velocity
+        mujoco.mj_forward(self.model, self.data)
+        return {
+            "body": names[0],
+            "position": position,
+            "quaternion": quaternion.tolist(),
+            "linear_velocity": linear_velocity,
+            "angular_velocity": angular_velocity.tolist(),
+        }
 
     def _restore(self) -> dict[str, Any]:
         active_wrenches = len(self._active_wrenches)
