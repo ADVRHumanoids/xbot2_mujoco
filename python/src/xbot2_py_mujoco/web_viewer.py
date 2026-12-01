@@ -37,6 +37,13 @@ class _App(app.App):
     def _on_overlays(self, snapshot: _OverlaySnapshot):
         self.viewer.extra_geoms = list(snapshot.geoms)
 
+    @messages.handler
+    def _on_post_model_geom_groups(self, event: messages.PostModelEvent):
+        # As the native viewer: show the URDF visual geoms (group 0) and hide the collision geoms (group 1); both can
+        # be toggled from Visibility Groups or with the 0/1 keys.
+        self.viewer.vis_options.geomgroup[0] = 1
+        self.viewer.vis_options.geomgroup[1] = 0
+
 
 class _Controls(plugin.SimPlugin):
     def __init__(self, simulator):

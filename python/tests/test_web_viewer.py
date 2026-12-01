@@ -57,6 +57,15 @@ def test_studio_controls_update_wrapper_without_stepping():
     simulator.run.assert_not_called()
 
 
+def test_web_viewer_shows_visual_and_hides_collision_geoms_on_model_load():
+    application = web._App.__new__(web._App)
+    options = mujoco.MjvOption()
+    options.geomgroup[:] = (0, 1, 0, 1, 0, 0)
+    application._viewer = SimpleNamespace(vis_options=options)
+    application._on_post_model_geom_groups(web.messages.PostModelEvent.__new__(web.messages.PostModelEvent))
+    assert options.geomgroup.tolist() == [1, 0, 0, 1, 0, 0]
+
+
 def test_web_launch_failure_closes_handle(monkeypatch):
     model = mujoco.MjModel.from_xml_string('<mujoco/>')
     handle = Mock()
