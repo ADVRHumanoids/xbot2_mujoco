@@ -66,8 +66,15 @@ def parse_args(argv=None):
     s = p.add_argument_group('SimulatorWrapper')
     s.add_argument('--srdf',       metavar='PATH', help='Path to robot SRDF file')
     s.add_argument('--srdf-cmd',   metavar='CMD',  help='Command that generates the SRDF')
-    s.add_argument('--headless',              action='store_true', help='Disable MuJoCo viewer')
+    viewers = s.add_mutually_exclusive_group()
+    viewers.add_argument('--headless', action='store_true', help='Disable MuJoCo viewer')
+    viewers.add_argument('--web-viewer', action='store_true', help='Opt in to MuJoCo Studio web viewer')
+    s.add_argument('--web-port', type=int, choices=range(65536), default=0, metavar='PORT',
+                   help='Web viewer port (0 selects a free port starting at 8080)')
+    s.add_argument('--web-open-browser', action='store_true', help='Open the web viewer in a browser')
     s.add_argument('--viewer-fps',            type=int,   default=60,    metavar='N',   help='Viewer render fps (default: 60)')
+    s.add_argument('--base-velocity-plot-body', metavar='BODY',
+                   help='Show linear and angular velocity plots in this body frame')
     s.add_argument('--disable-ros',           action='store_true', help='Disable ROS2 publishing')
     s.add_argument('--ros-node-name',         metavar='NAME', help='ROS2 node name')
     s.add_argument('--ros-topic',             metavar='TOPIC', help='ROS2 robot_description topic')
@@ -141,16 +148,19 @@ def _load_spawn_locations(path):
     if path is None:
         return [(0.0, 0.0, 0.0)]
     locations = yaml.safe_load(Path(path).read_text())
-    if isinstance(locations, dict):
-        locations = locations.get('spawn_locations')
+    if isinstance(locations, dict) and 'spawn_locations' in locations:
+        locations = locations['spawn_locations']
     if not locations:
         raise ValueError('Spawn file must contain at least one spawn location')
+    if isinstance(locations, dict):
+        locations = locations.values()
     try:
         locations = [tuple(float(value) for value in location) for location in locations]
     except (TypeError, ValueError) as exc:
         raise ValueError('Spawn locations must be [x, y, z] values') from exc
-    if any(len(location) != 3 for location in locations):
-        raise ValueError('Spawn locations must be [x, y, z] values')
+    if any(len(location) != 3 or not all(math.isfinite(value) for value in location)
+           for location in locations):
+        raise ValueError('Spawn locations must be finite [x, y, z] values')
     return locations
 
 
@@ -185,7 +195,7 @@ def main():
     spawn_file = args.spawn_file
     if spawn_file is None and args.detect_spawn_locations:
         spawn_file = _detect_spawn_file(args.xml_merges)
-    spawn_locations = _load_spawn_locations(spawn_file)
+    spawn_locations = _load_spawn_locations(spawn_file) if spawn_file is not None else None
     pose_links = _pose_links(args.pose_links)
 
     # create the mjcf file (xml) from the urdf, merging extra xml files and
@@ -224,6 +234,10 @@ def main():
         q_init=gen.q_init,
         viewer=not args.headless,
         viewer_fps=args.viewer_fps,
+        viewer_backend="web" if args.web_viewer else "native",
+        web_port=args.web_port,
+        web_open_browser=args.web_open_browser,
+        base_velocity_plot_body=args.base_velocity_plot_body,
         ros=not args.disable_ros,
         ros_node_name=args.ros_node_name,
         ros_robot_description_topic=args.ros_topic,

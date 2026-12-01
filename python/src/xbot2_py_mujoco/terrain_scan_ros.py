@@ -11,7 +11,8 @@ from xbot2_py_mujoco.terrain_scan import TerrainScan
 def pointcloud_from_scan(scan: TerrainScan, frame_id: str):
     """Return an organized XYZ PointCloud2 in the scan body's full local frame.
 
-    Rows are forward samples, columns lateral samples. Invalid rays retain
+    Rows are lateral samples, columns forward samples, so the point order is
+    Isaac Lab's (forward index fastest). Invalid rays retain
     their matrix positions as NaN XYZ points. Pose and time come from the scan
     snapshot, so conversion remains correct even after the robot has moved.
     """

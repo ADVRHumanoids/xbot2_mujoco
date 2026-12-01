@@ -63,6 +63,70 @@ def gen_finalized(urdf_str, config_xml_str, world_xml_str):
 # Construction
 # ---------------------------------------------------------------------------
 
+@pytest.mark.parametrize('as_bytes', [False, True])
+@pytest.mark.parametrize('with_declaration', [False, True])
+def test_preprocess_urdf_accepts_encoding_declaration(as_bytes, with_declaration):
+    xml = '<robot name="robôt"><link name="base_link"/></robot>'
+    if with_declaration:
+        xml = '<?xml version="1.0" encoding="utf-8"?>' + xml
+    if as_bytes:
+        xml = xml.encode('utf-8')
+
+    processed = MjcfGenerator._preprocess_urdf(xml)
+    robot = etree.fromstring(processed.encode('utf-8'))
+    assert robot.get('name') == 'robôt'
+    assert robot.find('link').get('name') == 'base_link'
+    assert robot.find('mujoco/compiler').get('angle') == 'radian'
+
+
+@pytest.mark.parametrize('copy_assets', [False, True])
+@pytest.mark.parametrize('missing_asset', [False, True])
+def test_resolve_package_assets_uses_ament(monkeypatch, tmp_path, copy_assets, missing_asset):
+    package_share = tmp_path / 'installed_package'
+    mesh = package_share / 'meshes' / 'part.stl'
+    mesh.parent.mkdir(parents=True)
+    if not missing_asset:
+        mesh.write_bytes(b'mesh contents')
+    requested_packages = []
+
+    def get_share(package):
+        requested_packages.append(package)
+        return str(package_share)
+
+    monkeypatch.setattr(
+        'xbot2_py_mujoco.mjcf_tools.get_package_share_directory', get_share,
+    )
+    gen = object.__new__(MjcfGenerator)
+    gen.mj_assetsdir = str(tmp_path / 'assets')
+    gen.copy_assets = copy_assets
+    Path(gen.mj_assetsdir).mkdir()
+    xml = '<robot><mesh filename="package://robot_description/meshes/part.stl"/></robot>'
+
+    if missing_asset:
+        with pytest.raises(FileNotFoundError, match='Asset not found:') as exc:
+            gen._resolve_ros_package_uri_and_copy_assets(xml)
+        assert str(mesh) in str(exc.value)
+        assert not list(Path(gen.mj_assetsdir).iterdir())
+    else:
+        processed = gen._resolve_ros_package_uri_and_copy_assets(xml)
+        destination = Path(gen.mj_assetsdir) / '0_part.stl'
+        assert destination.read_bytes() == mesh.read_bytes()
+        assert destination.is_symlink() == (not copy_assets)
+        assert etree.fromstring(processed).find('mesh').get('filename') == './assets/0_part.stl'
+    assert requested_packages == ['robot_description']
+
+
+def test_resolve_assets_ignores_gazebo_plugin_libraries(tmp_path):
+    gen = object.__new__(MjcfGenerator)
+    gen.mj_assetsdir = str(tmp_path)
+    gen.copy_assets = False
+    xml = '<robot><gazebo><plugin name="server" filename="libserver.so"/></gazebo></robot>'
+
+    processed = gen._resolve_ros_package_uri_and_copy_assets(xml)
+    assert etree.fromstring(processed).find('gazebo/plugin').get('filename') == 'libserver.so'
+    assert not list(tmp_path.iterdir())
+
+
 def test_generator_constructs(gen):
     assert gen is not None
     assert gen.mj_xml_tree is not None
@@ -85,6 +149,28 @@ def test_generator_root_body_present(gen):
 def test_merge_xml_adds_default_class(gen_with_config):
     default_leg = gen_with_config.mj_xml_tree.xpath('//default[@class="robot_leg"]')
     assert default_leg, '<default class="robot_leg"> should be present after merge'
+
+
+@pytest.mark.parametrize('contents', [
+    'spawn_locations:\n  terrain_r0_c0_stairs: [1, 2, 3]\n',
+    'spawn_locations:\n  - [1, 2, 3]\n',
+])
+def test_merge_xml_ships_spawn_file(urdf_str, tmp_path, contents):
+    world = tmp_path / 'terrain.xml'
+    world.write_text('<mujoco><worldbody><geom name="ground" type="plane" size="1 1 .1"/></worldbody></mujoco>')
+    spawn_file = tmp_path / 'spawn_locations.yaml'
+    spawn_file.write_text(contents)
+    generator = MjcfGenerator('spawn_sidecar', urdf_str, output_dir=str(tmp_path / 'compiled'))
+    generator.merge_xml(world)
+    generator.generate_mjcf_string()
+    output = Path(generator.mj_xml_path).with_name('spawn_locations.yaml')
+    assert output.read_text() == contents
+    # Further merges without a sidecar must preserve the terrain's spawn file.
+    config = tmp_path / 'config' / 'config.xml'
+    config.parent.mkdir()
+    config.write_text('<mujoco/>')
+    generator.merge_xml(config)
+    assert output.read_text() == contents
 
 
 def test_merge_xml_preserves_default_classes_from_multiple_sources(urdf_str, config_xml_str):
@@ -301,3 +387,51 @@ def test_urdf_geom_groups_keep_collision_settings(urdf_str):
     imported = mujoco.MjModel.from_xml_path(gen.mj_urdf_path)
     assert model.geom_contype.tolist() == imported.geom_contype.tolist()
     assert model.geom_conaffinity.tolist() == imported.geom_conaffinity.tolist()
+
+
+def test_unused_sdf_asset_removed_without_changing_physics(gen):
+    import numpy as np
+    gen.merge_xml('''<mujoco>
+      <extension><plugin plugin="mujoco.sdf.torus">
+        <instance name="unused"><config key="radius1" value=".1"/>
+          <config key="radius2" value=".02"/></instance>
+      </plugin></extension>
+      <asset><mesh name="unused"><plugin instance="unused"/></mesh></asset>
+    </mujoco>''')
+    before = mujoco.MjModel.from_xml_string(etree.tostring(gen.mj_xml_tree).decode())
+    after = mujoco.MjModel.from_xml_string(gen.generate_mjcf_string())
+    assert before.nplugin == 1 and after.nplugin == 0
+    assert (after.nq, after.nv, after.ngeom) == (before.nq, before.nv, before.ngeom)
+    before_data, after_data = mujoco.MjData(before), mujoco.MjData(after)
+    for _ in range(10):
+        mujoco.mj_step(before, before_data)
+        mujoco.mj_step(after, after_data)
+    np.testing.assert_array_equal(after_data.qpos, before_data.qpos)
+    np.testing.assert_array_equal(after_data.qvel, before_data.qvel)
+
+
+@pytest.mark.parametrize('reference', [
+    '<worldbody><geom mesh="kept" type="mesh"/></worldbody>',
+    '<default><geom mesh="kept"/></default>',
+    '<include file="other.xml"/>',
+])
+def test_sdf_cleanup_keeps_potentially_referenced_assets(gen, reference):
+    gen.merge_xml('''<mujoco><extension><plugin plugin="mujoco.sdf.torus">
+      <instance name="kept"/></plugin></extension>
+      <asset><mesh name="kept"><plugin instance="kept"/></mesh></asset>
+    </mujoco>''')
+    gen.merge_xml('<mujoco>' + reference + '</mujoco>')
+    gen._finalize_xml()
+    assert gen.mj_xml_tree.xpath('./asset/mesh[@name="kept"]')
+    assert gen.mj_xml_tree.xpath('./extension/plugin/instance[@name="kept"]')
+
+
+def test_sdf_cleanup_keeps_instance_used_by_geom(gen):
+    gen.merge_xml('''<mujoco><extension><plugin plugin="mujoco.sdf.torus">
+      <instance name="kept"/></plugin></extension>
+      <asset><mesh name="unused"><plugin instance="kept"/></mesh></asset>
+      <worldbody><geom type="sdf"><plugin instance="kept"/></geom></worldbody>
+    </mujoco>''')
+    gen._finalize_xml()
+    assert not gen.mj_xml_tree.xpath('./asset/mesh[@name="unused"]')
+    assert gen.mj_xml_tree.xpath('./extension/plugin/instance[@name="kept"]')

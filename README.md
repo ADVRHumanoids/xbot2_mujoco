@@ -9,6 +9,85 @@ The MuJoCo simulator interfaced with Xbot2. The design is based around two main 
    - manipulating the resulting XML with the custom `<reference>` and `<setattribute>` tags
  - The `MjXbot2Bridge`: connects the simulation to an instance of Xbot2 running in a separate executable; communication happens via a UNIX socket, and uses JSON for serialization
 
+## MuJoCo 4 and optional web viewer
+
+The Python package pins MuJoCo **4.0.1**. Upgrade in the same environment used
+by your simulator:
+
+```bash
+python -m pip install -e ./python
+```
+
+MuJoCo 4 splits its distribution into `mujoco-core`, `mujoco-studio`, and
+`mujoco-studio-wasm`. If upgrading from 3.x produces an import error about
+missing core bindings, repair the shared package files:
+
+```bash
+python -m pip install --force-reinstall --no-deps \
+  mujoco==4.0.1 mujoco-core==4.0.1 mujoco-studio==4.0.1
+```
+
+The native passive viewer remains the default. Opt in to the new Studio web
+viewer with the same URDF/XML options used for native simulation:
+
+```bash
+python -m xbot2_py_mujoco.simulate --urdf robot.urdf --xml world.xml \
+  --web-viewer --web-port 8080
+```
+
+Open `http://localhost:8080` in a browser, or add `--web-open-browser`.
+`--web-port 0` (the default) selects the first free port starting at 8080 and
+prints its URL. `--headless` and `--web-viewer` are mutually exclusive.
+From Python, use `SimulatorWrapper(model, viewer_backend="web", web_port=8080)`.
+`viewer=False` disables either backend. Studio imports only when requested.
+
+The simulator owns physics, XBot2 communication, ROS publishing, and pacing in
+both viewers. Space, Right Arrow, R, and +/− retain the wrapper's pause,
+advance, respawn, and RTF controls. Terrain scans, payload spheres, and force
+arrows are also streamed. Studio's pause/speed and single-step requests use the
+same wrapper controls; single-step advances approximately 16.7 ms. Studio's
+model-loading UI is disabled because replacing the model would invalidate the
+bridge and scanner. Studio history and control-noise simulation plugins are not
+installed. Browser tab closure leaves simulation and the server running for
+reconnection; use Ctrl+C in the simulator terminal to stop.
+
+MuJoCo 4.0.1's upstream web server listens on **all network interfaces** and
+has no authentication or encryption. Use a trusted network/firewall. For remote
+access, forward the port with `ssh -L 8080:localhost:8080 HOST` and visit
+localhost; this also satisfies the browser's secure-context requirement.
+Rendering runs in the browser, so the web viewer needs no display or GPU on the
+simulation host. RGB-D observation rendering still needs its own graphics backend.
+MJCF generation removes unreferenced `mujoco.sdf.*` mesh assets and their
+orphaned plugin instances. This fixes Kyon's otherwise unused torus asset
+crashing Studio's browser client; referenced meshes and collision geometry are
+preserved. Active native plugins still require support in the upstream browser
+build.
+See the [upstream web viewer documentation](https://mujoco.readthedocs.io/en/4.0.1/studio/web_viewers.html).
+
+The opt-in Kyon system test generates the robot from installed `kyon_mujoco`
+and `kyon_urdf` resources, then checks headless, native, and web modes with ROS,
+terrain scans, payload overlays, pause/resume, and timed advances. The web
+system test restricts its listener to localhost with a test-only socket override:
+
+```bash
+# Source ROS and your Kyon workspace first; activate the simulator environment.
+KYON_MUJOCO_TEST=1 xvfb-run -a python -m pytest \
+  python/tests/test_kyon_integration.py -v
+```
+
+To also exercise real browser rendering and keyboard controls, install Playwright
+in the test environment (`python -m pip install playwright`) and provide Chrome
+on PATH, or install its browser with `python -m playwright install chromium`:
+
+```bash
+KYON_MUJOCO_TEST=1 KYON_MUJOCO_BROWSER_TEST=1 xvfb-run -a python -m pytest \
+  python/tests/test_kyon_integration.py -v
+```
+
+Use a real display instead of `xvfb-run` when available. The regular regression
+suite is `MUJOCO_GL=egl python -m pytest python/tests -q`; Kyon system tests are
+skipped unless explicitly enabled.
+
 ## Velocity control with integral error
 
 For a joint controlled by velocity, use MuJoCo's built-in `intvelocity`
@@ -59,6 +138,27 @@ startup setting, also leaving existing deadlines intact.
 The equivalent remote JSON request is
 `{"command": "set_actuator_delay", "delay": 0.01}`.
 
+
+## Injecting a custom Python bridge
+
+`SimulatorWrapper(..., bridge_factory=factory)` calls `factory(model, data)`
+with the model and simulator-owned `MjData`. The returned object implements:
+
+- `receive()`: called before every physics step to update actuator commands.
+- `send_state()`: called after stepping at `send_state_decimation`.
+- `close()`: releases bridge resources when the simulator closes.
+- Optional `reset()`: clears controller state after initial joint placement and
+  on simulator reset/respawn. It preserves the pose already set by the wrapper.
+  Existing bridges without this hook retain `reset_velocity_integrators()`.
+
+An injected bridge overrides the default XBot2 transport regardless of
+`enable_xbot2_bridge`. Without a factory, the default remains enabled;
+`enable_xbot2_bridge=False` disables it. XBot2 transport/diagnostics imports
+are lazy, so custom bridges do not require those packages at runtime.
+`enable_pacing=False` disables real-time throttling; its default is `True`.
+`physics_steps` and `elapsed_time` count actual physics steps across resets.
+Remote actuator-delay/noise tuning is available only if the selected bridge
+implements those additional actuator-tuning methods.
 
 ## Viewer pause controls
 
@@ -238,6 +338,17 @@ model = mujoco.MjModel.from_xml_string(mjcf_str)
   assets/            # mesh/texture files (symlinked or copied)
 ```
 
+# Deterministic terrain layout
+
+Set `TerrainGeneratorCfg(deterministic=True, terrain_type_axis="columns", ...)`
+to assign terrain types to columns in `sub_terrains` declaration order, ignoring
+`proportion` and `curriculum`. Set `num_cols` to the number of terrain types.
+Rows linearly span `difficulty_range`, including its minimum and maximum;
+a single difficulty row uses the minimum. Use `terrain_type_axis="rows"` to
+assign types to rows and interpolate difficulty across columns instead, with
+`num_rows` equal to the number of types. Keep a fixed `seed` for repeatable
+random grid and noise geometry within the deterministic layout.
+
 # Open stairs terrain
 
 The terrain generator supports `MeshOpenPyramidStairsTerrainCfg` and
@@ -281,7 +392,27 @@ tread over its lower neighbor. Thickness must be smaller than the minimum
 step height, and overlap must be nonnegative and smaller than `step_width`.
 Inverted stairs also require a positive opening above the landing. Generated
 terrain geoms use group **2**, and `spawn_locations.yaml` places spawns above
-each central landing using `spawn_height`.
+each central landing using `spawn_height`. Its `spawn_locations` map uses unique
+tile names, `{sub_terrain_name}_{rowid}` in deterministic mode (zero-based
+difficulty row index, or column index when types occupy rows), and
+`terrain_r{row}_c{column}_{sub_terrain_name}` otherwise, with `[x, y, z]` world
+positions as values. The simulator accepts both this map and legacy lists of
+positions, choosing a random position for startup and keyboard respawns.
+When `MjcfGenerator.merge_xml()` receives a terrain XML `Path`, it also copies
+the adjacent `spawn_locations.yaml` beside the final robot MJCF, so downstream
+rollout scripts can find the named positions automatically.
+
+# ROS 2 odometry
+
+With `ros=True` (the default), the simulator publishes `nav_msgs/msg/Odometry`
+on `/<body_name>/odom` for every movable root body (a direct child of the world
+body with at least one joint). Unnamed roots use `body_<id>` as their name.
+Messages use simulation time, `world` as `header.frame_id`, and the body name
+as `child_frame_id`. Pose is expressed in world coordinates; linear and angular
+velocity are expressed in the body frame at its origin. Publishing follows
+`send_state_decimation` and works headless. Covariances retain their default
+zero values. ROS environments need `nav_msgs` installed; `ros=False` /
+`--disable-ros` disables odometry publishing.
 
 # Terrain height scan
 
@@ -370,8 +501,11 @@ dimensions straddle it symmetrically. Rays start at the body's world Z plus
 `z_offset`, point along world −Z, and stop at `max_distance`. Choose the start
 height above the terrain of interest. The first surface below that height wins.
 
-`scan.heights` contains world Z in meters, indexed `[forward_index, lateral_index]`.
-`scan.x` and `scan.y` are N×M arrays giving each ray's world coordinates (including
+`scan.heights` contains world Z in meters as an M×N array indexed
+`[lateral_index, forward_index]`. This is Isaac Lab's ray order
+(`GridPatternCfg`, default `ordering="xy"`): `scan.heights.ravel()` lists the rays
+with the forward index varying fastest, as an Isaac-trained policy expects.
+`scan.x` and `scan.y` are M×N arrays giving each ray's world coordinates (including
 at missed rays); `scan.center`,
 `scan.ray_start_height`, and `scan.time` record the observation pose and simulation
 time. Misses have a NaN height, `scan.valid == False`, and `scan.geom_ids == -1`.
@@ -397,8 +531,9 @@ The cloud's `frame_id` is the scan body name, which should match the robot root
 link's ROS frame (for example `pelvis`). XYZ coordinates use that body's full
 local frame, including roll and pitch, captured when the scan was acquired.
 The header stamp uses MuJoCo simulation time. Consumers using TF should use the
-same simulation time base. The organized cloud has `height=N`, `width=M`, and
-FLOAT32 `x`, `y`, `z` fields, in forward/lateral matrix order. Missed rays retain
+same simulation time base. The organized cloud has `height=M`, `width=N`, and
+FLOAT32 `x`, `y`, `z` fields, in the same order as `scan.heights` (Isaac Lab's
+ray order). Missed rays retain
 their slots as NaN XYZ points; `is_dense` is false if any point is invalid.
 ROS environments need `sensor_msgs` and `sensor_msgs_py` installed.
 
@@ -417,6 +552,54 @@ rebuilding your overlays, then call `viewer.sync()`. Markers add no collision
 geometry and are limited by the scene's available geom capacity.
 
 # Remote control
+
+The controls are owned by `SimulatorWrapper` and are available directly from
+Python with no endpoint, ZeroMQ socket, XBot2 transport, or ROS node running:
+
+```python
+sim.set_friction('.*_foot', [.8, .005, .001], regex=True)
+sim.set_contact_parameters('base_link', solref=[.01, 1], condim=4)
+sim.set_body_properties('base_link', mass=25, com=[.02, 0, .08])
+sim.add_payload('base_link', mass=5, position=[.2, 0, .1])
+sim.set_joint_torque_limits('.*_knee', 40, regex=True)
+sim.set_actuator_delay(.02)
+sim.set_velocity_feedback_noise('.*_knee', .05, regex=True)
+sim.set_body_pose('base_link', [0, 0, .5], quaternion=[1, 0, 0, 0])
+sim.apply_wrench('base_link', force=[100, 0, 0], torque=[0, 0, 5],
+                 frame='local', duration=.25)
+sim.clear_wrenches('base_link')
+sim.restore()
+```
+
+Python body/joint selectors are exact names by default; pass a sequence for
+multiple selectors or `regex=True` for full-name regex matching. Wrenches and
+payloads accept a single body name or regex. Vectors accept lists, tuples, or
+NumPy arrays. Force is in N and torque in Nm, applied at the body COM.
+`global`/`world` and `local`/`body` are equivalent frame names. Omitting wrench
+`duration` sets/replaces a persistent wrench on each selected body. Supplying
+a positive simulation-time duration adds a timed wrench; overlapping timed and
+persistent wrenches sum. `clear_wrenches()` clears all body forces, including
+raw `data.xfrc_applied`; a body name clears only that body's wrenches.
+
+The viewer draws force arrows and payload markers for local Python calls as well
+as remote requests. Use `sim.set_status_text('...')` for a small top-left text
+overlay, or an empty string to clear it; this requires viewer `set_texts` support.
+For offscreen consumers, `sim.control.update_visuals(renderer.scene, clear=False)`
+appends the same cues without removing model geometry, and
+`sim.draw_status_text(rgb_frame)` adds the corner text to video pixels.
+
+`control_request(request_dict)` accepts every JSON command documented below,
+returns its result, and raises `CommandError` (a `ValueError`) for invalid input.
+`restore()` restores model properties and tuning defaults, removes payloads,
+and clears applied forces while preserving pose, velocity, controls and time.
+Actuator delay/noise require support from the selected bridge; both the XBot2
+bridge and policy toolkit's ONNX bridge implement them.
+
+Call Python controls between physics steps on the simulation thread. An optional
+`RemoteControlServer` forwards `mjctl` requests to the same `sim.control` object,
+sharing validation, startup snapshots, payloads and wrench scheduling with local
+calls. Closing the network server alone leaves that shared state intact. Wrapper
+reset/respawn clears wrenches; model-property changes persist until `restore()`.
 
 Install the Python package from the repository root to get the `mjctl` command
 (activate your Python environment first):
@@ -442,8 +625,8 @@ reply. Start the simulator with remote control enabled as shown below, then run
 | `body` | `BODY... [--mass KG] [--com X Y Z] [--regex]` | Set positive total mass and/or COM in local meters. At least one option is required; rotational inertia stays unchanged. |
 | `payload` | `BODY --mass KG --position X Y Z [--regex]` | Attach a positive point mass at a local position in meters, replacing the previous payload relative to startup properties. |
 | `torque-limits` | `JOINT... --limit VALUE [--exact]` | Set a non-negative symmetric net actuator limit in Nm for hinges or N for slides. Zero disables output. Joint selectors are full-name regex by default. |
-| `actuator-delay` | `--seconds SEC` | Set the uniform XBot2 command delay in non-negative simulation seconds. Zero disables it. Pending commands keep their deadlines. |
-| `velocity-noise` | `JOINT... --stddev VALUE [--exact]` | Add independent Gaussian noise to joint velocity feedback sent to XBot2. Standard deviation is in rad/s for hinges and m/s for slides; zero disables it. Joint selectors are full-name regex by default. |
+| `actuator-delay` | `--seconds SEC` | Set the selected bridge's uniform command delay in non-negative simulation seconds. Zero disables it. Pending commands keep their deadlines. |
+| `velocity-noise` | `JOINT... --stddev VALUE [--exact]` | Add independent Gaussian noise to joint velocity feedback used by the selected bridge. Standard deviation is in rad/s for hinges and m/s for slides; zero disables it. Joint selectors are full-name regex by default. |
 | `pose` | `BODY --position X Y Z [--quaternion W X Y Z] [--linear-velocity X Y Z] [--angular-velocity X Y Z]` | Place a body moved by a single free joint (an object, or a floating robot base) at a world pose in meters, with world-frame velocities in m/s and rad/s. The orientation defaults to identity and is normalized, the velocities default to zero. Joint positions, controls and simulation time are unchanged. JSON command `set_body_pose`. |
 | `restore` | None | Restore API-managed startup properties and actuator delay, clear velocity feedback noise, remove payloads, cancel wrenches, and clear all applied forces without resetting simulation state. |
 
@@ -615,15 +798,16 @@ mjctl torque-limits '.*_knee' \
 
 Use `--exact` with `torque-limits` or `velocity-noise` to select literal joint names.
 For example, `mjctl velocity-noise '.*_knee' --stddev 0.05` adds zero-mean
-noise to each selected velocity feedback sample. The simulator's true joint
-velocities and actuator calculations remain unchanged. The limits take
+noise to each selected velocity feedback sample. Noise does not directly modify
+true MuJoCo velocities or native actuator calculations; XBot2 clients or the
+ONNX policy receive the perturbed feedback. The limits take
 effect on the next simulation step without resetting pose, velocity, controls,
 or time. Existing actuator force limits still apply and can further restrict
 output. These joint limits constrain actuator output, not external contact forces
 or remotely applied wrenches.
 
 The `restore` command restores all contact, body, and joint torque-limit properties managed by this
-API to the values captured when the server started. It also cancels scheduled
+API to the values captured when the simulator control state was created. It also cancels scheduled
 wrenches, removes added payloads (including their inertia changes), and clears
 both Cartesian and generalized applied-force arrays. It restores the startup
 actuator command delay and clears velocity feedback noise; queued commands keep
@@ -654,3 +838,15 @@ center of mass. Arrow length scales with force magnitude (100 N gives a 0.5 m
 arrow). Body-frame forces track the body's orientation, overlapping forces sum,
 and expired or cancelled forces disappear. Pure torques have no force arrow.
 These markers are viewer overlays and add no mass or collision geometry.
+
+### Base velocity plots
+
+Pass `--base-velocity-plot-body pelvis` to show separate linear (m/s) and
+angular (rad/s) velocity plots inside the passive viewer. Both use the selected
+link origin and its local x/y/z axes. The plots show the last 10 seconds of
+simulation time (up to 1,000 samples), and clear on reset or respawn.
+Omitting the option disables plotting; headless runs skip it.
+A viewer exposing `set_figures` is required.
+
+For Kyon, enable them with
+`ros2 launch kyon_mujoco kyon_world.launch enable_base_velocity_plot:=true`.

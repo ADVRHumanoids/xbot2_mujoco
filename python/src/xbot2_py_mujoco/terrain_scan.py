@@ -9,9 +9,11 @@ import numpy as np
 
 @dataclass(frozen=True)
 class TerrainScan:
-    """Arrays indexed [forward_index, lateral_index]; misses are NaN / -1.
+    """M x N arrays indexed [lateral_index, forward_index]; misses are NaN / -1.
 
-    x and y are N x M arrays of world coordinates for each ray origin.
+    This is Isaac Lab's ray order (GridPatternCfg, ordering='xy'): flattening
+    in C order, e.g. ``heights.ravel()``, makes the forward index vary fastest.
+    x and y hold the world coordinates of each ray origin.
     """
 
     time: float
@@ -140,22 +142,22 @@ class TerrainScanner:
         yaw = np.arctan2(body_x[1], body_x[0]) if np.linalg.norm(body_x) > 1e-12 else 0.0
         c, s = np.cos(yaw), np.sin(yaw)
         # Only yaw rotates the grid: every origin stays on the same world-Z plane.
-        dx, dy = np.meshgrid(self._x, self._y, indexing='ij')
+        # 'xy' indexing gives M x N arrays in Isaac Lab's order (see TerrainScan).
+        dx, dy = np.meshgrid(self._x, self._y, indexing='xy')
         x = center[0] + c * dx - s * dy
         y = center[1] + s * dx + c * dy
         start_z = float(center[2] + self.z_offset)
-        heights = np.full(self.shape, np.nan)
-        geom_ids = np.full(self.shape, -1, dtype=np.int32)
+        heights = np.full(dx.shape, np.nan)
+        geom_ids = np.full(dx.shape, -1, dtype=np.int32)
         direction = np.array([0.0, 0.0, -1.0])
         origin = np.empty(3)
         hit = np.empty(1, dtype=np.int32)
-        for i in range(self.shape[0]):
-            for j in range(self.shape[1]):
-                origin[:] = (x[i, j], y[i, j], start_z)
-                distance = mujoco.mj_ray(
-                    self.model, data, origin, direction, self._geomgroup, 1, -1, hit,
-                )
-                if 0 <= distance <= self.max_distance:
-                    heights[i, j] = start_z - distance
-                    geom_ids[i, j] = hit[0]
+        for index in np.ndindex(dx.shape):
+            origin[:] = (x[index], y[index], start_z)
+            distance = mujoco.mj_ray(
+                self.model, data, origin, direction, self._geomgroup, 1, -1, hit,
+            )
+            if 0 <= distance <= self.max_distance:
+                heights[index] = start_z - distance
+                geom_ids[index] = hit[0]
         return TerrainScan(float(data.time), center, x, y, start_z, heights, geom_ids, rotation)

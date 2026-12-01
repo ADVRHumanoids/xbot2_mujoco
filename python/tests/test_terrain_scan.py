@@ -45,7 +45,7 @@ def test_flat_scan_excludes_entire_articulated_robot_and_preserves_state():
     scan = scanner.scan(data)
 
     np.testing.assert_allclose(scan.center, [2, -3, 1])
-    dx, dy = np.meshgrid([-.2, 0, .2], [-.15, -.05, .05, .15], indexing='ij')
+    dx, dy = np.meshgrid([-.2, 0, .2], [-.15, -.05, .05, .15], indexing='xy')
     np.testing.assert_allclose(scan.x, 2 + np.cos(.8) * dx - np.sin(.8) * dy)
     np.testing.assert_allclose(scan.y, -3 + np.sin(.8) * dx + np.cos(.8) * dy)
     np.testing.assert_allclose(scan.heights, 0)
@@ -77,9 +77,9 @@ def test_step_height_and_misses():
       <geom name="step" type="box" pos=".2 0 .1" size=".09 .09 .1"/>
     </worldbody>''')
     scan = TerrainScanner(model, "robot", shape=(3, 1), spacing=(.2, .2)).scan(data)
-    np.testing.assert_allclose(scan.heights[:, 0], [np.nan, np.nan, .2], equal_nan=True)
-    assert scan.geom_ids[:, 0].tolist() == [-1, -1, model.geom("step").id]
-    assert scan.valid[:, 0].tolist() == [False, False, True]
+    np.testing.assert_allclose(scan.heights[0, :], [np.nan, np.nan, .2], equal_nan=True)
+    assert scan.geom_ids[0, :].tolist() == [-1, -1, model.geom("step").id]
+    assert scan.valid[0, :].tolist() == [False, False, True]
     short = TerrainScanner(model, "robot", shape=(3, 1), spacing=(.2, .2), max_distance=1)
     assert not short.scan(data).valid.any()
 
@@ -99,8 +99,8 @@ def test_height_field_and_mesh():
     model.hfield_data[:] = .5
     scanner = TerrainScanner(model, "robot", shape=(3, 1), spacing=(.5, .1))
     scan = scanner.scan(data)
-    np.testing.assert_allclose(scan.heights[:, 0], [.2, .2, .6], atol=1e-7)
-    assert scan.geom_ids[-1, 0] == model.geom("mesh").id
+    np.testing.assert_allclose(scan.heights[0, :], [.2, .2, .6], atol=1e-7)
+    assert scan.geom_ids[0, -1] == model.geom("mesh").id
 
 
 def test_moving_nonrobot_body_is_included_and_invisible_terrain_is_skipped():
@@ -157,6 +157,15 @@ def test_simulator_updates_scan_at_configured_interval(monkeypatch):
     sim.close()
 
 
+
+def test_flattened_rays_follow_isaac_lab_order():
+    """Isaac Lab's GridPatternCfg(ordering='xy') lists rays with x (forward) fastest."""
+    model, data = make_scene('<worldbody><geom type="plane" size="10 10 .1"/></worldbody>')
+    scan = TerrainScanner(model, "robot", shape=(3, 2), spacing=(.2, .1)).scan(data)
+    assert scan.heights.shape == (2, 3)
+    expected = [(x, y) for y in (-.05, .05) for x in (-.2, 0, .2)]
+    np.testing.assert_allclose(np.stack([scan.x.ravel(), scan.y.ravel()], 1), expected, atol=1e-12)
+
 def test_rotated_plane_returns_world_heights():
     model, data = make_scene('''<worldbody>
       <geom type="plane" size="10 10 .1" euler="0 30 0"/>
@@ -172,7 +181,7 @@ def test_grid_follows_yaw_without_tilting_with_roll_or_pitch():
     </worldbody>''')
     scanner = TerrainScanner(model, "robot", shape=(3, 2), spacing=(.2, .2))
     initial = scanner.scan(data)
-    np.testing.assert_allclose(initial.x, [[-.2, -.2], [0, 0], [.2, .2]])
+    np.testing.assert_allclose(initial.x, [[-.2, 0, .2]] * 2)
     # Rz(90 deg) Ry(0.4) Rx(-0.3): body heading is +world Y despite tilt.
     yaw_quat = np.array([np.sqrt(.5), 0, 0, np.sqrt(.5)])
     pitch_quat = np.array([np.cos(.2), 0, np.sin(.2), 0])
@@ -181,8 +190,8 @@ def test_grid_follows_yaw_without_tilting_with_roll_or_pitch():
     mujoco.mju_mulQuat(tilted, yaw_quat, pitch_quat)
     mujoco.mju_mulQuat(data.qpos[3:7], tilted, roll_quat)
     scan = scanner.scan(data)
-    expected_x = np.array([[.1, -.1]] * 3)
-    expected_y = np.array([[-.2, -.2], [0, 0], [.2, .2]])
+    expected_x = np.array([[.1] * 3, [-.1] * 3])
+    expected_y = np.array([[-.2, 0, .2]] * 2)
     np.testing.assert_allclose(scan.x, expected_x, atol=1e-12)
     np.testing.assert_allclose(scan.y, expected_y, atol=1e-12)
     # Downward world-vertical intersections with z = -tan(30 deg) * world X.
@@ -190,7 +199,7 @@ def test_grid_follows_yaw_without_tilting_with_roll_or_pitch():
     assert scan.ray_start_height == 3
     scene = mujoco.MjvScene(model, maxgeom=10)
     scan.add_visuals(scene)
-    for k, (i, j) in enumerate(np.ndindex(3, 2)):
+    for k, (i, j) in enumerate(np.ndindex(2, 3)):
         np.testing.assert_allclose(scene.geoms[k].pos,
                                    [expected_x[i, j], expected_y[i, j], scan.heights[i, j]],
                                    atol=1e-12)
@@ -204,15 +213,15 @@ def test_yawed_scan_hits_obstacle_along_body_forward_axis():
     assert not scanner.scan(data).valid.any()
     data.qpos[3:7] = [np.sqrt(.5), 0, 0, np.sqrt(.5)]
     scan = scanner.scan(data)
-    np.testing.assert_allclose(scan.heights[:, 0], [np.nan, np.nan, .2], equal_nan=True)
-    assert scan.geom_ids[2, 0] == model.geom("step").id
+    np.testing.assert_allclose(scan.heights[0, :], [np.nan, np.nan, .2], equal_nan=True)
+    assert scan.geom_ids[0, 2] == model.geom("step").id
 
 
 def test_vertical_body_x_axis_uses_world_x_heading():
     model, data = make_scene('<worldbody><geom type="plane" size="10 10 .1"/></worldbody>')
     data.qpos[3:7] = [np.sqrt(.5), 0, np.sqrt(.5), 0]
     scan = TerrainScanner(model, "robot", shape=(3, 1), spacing=(.2, .2)).scan(data)
-    np.testing.assert_allclose(scan.x[:, 0], [-.2, 0, .2])
+    np.testing.assert_allclose(scan.x[0, :], [-.2, 0, .2])
     np.testing.assert_allclose(scan.y, 0)
     np.testing.assert_allclose(scan.heights, 0)
 

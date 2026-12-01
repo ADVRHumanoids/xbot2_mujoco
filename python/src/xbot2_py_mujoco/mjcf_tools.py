@@ -1,6 +1,6 @@
 import os 
 import shutil
-import rospkg
+from ament_index_python.packages import get_package_share_directory
 from lxml import etree
 from copy import deepcopy
 from pathlib import Path
@@ -91,6 +91,11 @@ class MjcfGenerator:
                 destination = Path(self.mj_assetsdir) / source.name
                 shutil.copy2(source, destination)
                 asset.set('file', f'./assets/{destination.name}')
+            spawn_file = source_dir / 'spawn_locations.yaml'
+            if spawn_file.is_file():
+                destination = Path(self.mj_xml_dir) / spawn_file.name
+                if spawn_file.resolve() != destination.resolve():
+                    shutil.copy2(spawn_file, destination)
         self.mj_xml_tree = MjcfGenerator._tree_merge(self.mj_xml_tree, mj_opt_tree)
 
 
@@ -124,6 +129,9 @@ class MjcfGenerator:
 
 
     def _preprocess_urdf(XML):
+        # lxml requires bytes when XML includes an encoding declaration.
+        if isinstance(XML, str):
+            XML = XML.encode("utf-8")
         tree = etree.fromstring(XML)
         etree.strip_tags(tree, etree.Comment)
         robot = tree.xpath('/robot')[0]
@@ -139,43 +147,34 @@ class MjcfGenerator:
     
     
     def _resolve_ros_package_uri_and_copy_assets(self, urdf: str):
-        rospack = rospkg.RosPack()
-        seq_id = 0
-        urdf_processed = str()
-        last_pos = 0
-        pos = urdf.find('filename="')    
-        while pos != -1:
-            uri_start = pos + len('filename="')
-            uri_end = urdf.find('"', uri_start)
-            uri = urdf[uri_start:uri_end]
-
+        tree = etree.fromstring(urdf.encode('utf-8'))
+        # Gazebo plugin libraries also have filename attributes, but are not
+        # mesh or texture assets and must not be copied or checked here.
+        assets = tree.xpath('//mesh[@filename] | //texture[@filename]')
+        for seq_id, asset in enumerate(assets):
+            uri = asset.get('filename')
             if uri.startswith('package://'):
-                pkg_start = len('package://')
-                pkg_end = uri.find('/', pkg_start)
-                pkg_name = uri[pkg_start:pkg_end]
-                uri = rospack.get_path(pkg_name) + uri[pkg_end:] 
-            
+                pkg_name, relative_path = uri[len('package://'):].split('/', 1)
+                uri = os.path.join(get_package_share_directory(pkg_name), relative_path)
+
+            if not os.path.isfile(uri):
+                raise FileNotFoundError(f'Asset not found: {uri}')
+
             filename = os.path.basename(uri)
             dst_file = os.path.join(self.mj_assetsdir, str(seq_id) + '_' + filename)
-            seq_id += 1
             if not os.path.exists(dst_file):
-                try: 
+                if os.path.islink(dst_file):
                     os.remove(dst_file)
-                except: pass
-
                 if self.copy_assets:
                     shutil.copy(uri, dst_file)
                 else:
-                    os.symlink(uri, dst_file)
+                    os.symlink(os.path.abspath(uri), dst_file)
 
-            urdf_processed = urdf_processed + urdf[last_pos:uri_start] + './assets/' + os.path.basename(dst_file)
-            last_pos = uri_end
-            pos = urdf.find('filename="', uri_end)    
+            asset.set('filename', './assets/' + os.path.basename(dst_file))
 
-        urdf_processed = urdf_processed + urdf[last_pos:]
-        return urdf_processed
-    
-    
+        return etree.tostring(tree).decode('utf-8')
+
+
     def _tree_merge(a, b):
 
         def merge_key(elem):
@@ -200,6 +199,45 @@ class MjcfGenerator:
         return res
     
     
+    def _remove_unused_sdf_assets(self):
+        """Drop unused procedural SDF meshes and their orphaned instances.
+
+        Studio 4.0.1's browser cannot execute native SDF plugins, even when
+        the plugin only generated an unused mesh. Keep all referenced assets,
+        including references in defaults, and defer cleanup if includes may
+        contain references we cannot see here.
+        """
+        root = self.mj_xml_tree
+        if root.xpath('.//include'):
+            return
+        instances = {
+            instance.get('name')
+            for group in root.xpath('./extension/plugin')
+            if group.get('plugin', '').startswith('mujoco.sdf.')
+            for instance in group.findall('instance')
+        }
+        referenced_meshes = set(root.xpath('.//@mesh'))
+        removed_instances = set()
+        for mesh in root.xpath('./asset/mesh[plugin]'):
+            if not mesh.get('name') or mesh.get('name') in referenced_meshes:
+                continue
+            plugins = mesh.findall('plugin')
+            if not all(plugin.get('plugin', '').startswith('mujoco.sdf.')
+                       or plugin.get('instance') in instances for plugin in plugins):
+                continue
+            removed_instances.update(plugin.get('instance') for plugin in plugins)
+            mesh.getparent().remove(mesh)
+        referenced_instances = set(root.xpath('.//plugin/@instance'))
+        for group in root.xpath('./extension/plugin'):
+            removed = False
+            for instance in group.findall('instance'):
+                name = instance.get('name')
+                if name in removed_instances and name not in referenced_instances:
+                    group.remove(instance)
+                    removed = True
+            if removed and not len(group):
+                group.getparent().remove(group)
+
     def _finalize_xml(self):
         # process <reference> tags by inserting their body content in place 
         # and removing the <reference> tag itself
@@ -256,6 +294,8 @@ class MjcfGenerator:
                 except ValueError:
                     print(f'Warning: <q_init> joint "{joint_name}" has non-numeric value "{joint_value}", skipping')
             mujoco_root.remove(q_init_elem)
+
+        self._remove_unused_sdf_assets()
 
         # Keep capture settings outside MuJoCo's schema, like q_init.
         elements = mujoco_root.findall('rgbd')
