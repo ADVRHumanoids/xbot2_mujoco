@@ -17,6 +17,19 @@ from xbot2_py_mujoco.terrain_scan import TerrainScanner, TerrainScan
 from xbot2_py_mujoco.rgbd import RgbdCameraCfg, RgbdCameraManager, validate_cameras
 
 
+# The pacing sleep busy-waits its last PACING_SPIN_S seconds
+PACING_SPIN_S = 0.0002
+
+
+def precise_sleep(delay_sec: float, spin_sec: float):
+    """Sleep delay_sec seconds: with time.sleep() until spin_sec before the end, then busy-waiting, as time.sleep() can
+    wake up late by a fraction of a millisecond. A time.sleep() that wakes up later than spin_sec still ends late."""
+    end = time.perf_counter() + delay_sec
+    if delay_sec > spin_sec:
+        time.sleep(delay_sec - spin_sec)
+    while time.perf_counter() < end:
+        pass
+
 def MjXbot2Bridge(*args, **kwargs):
     """Load the default transport only when it is actually selected."""
     from xbot2_py_mujoco.mj_xbot2_bridge import MjXbot2Bridge as Bridge
@@ -64,7 +77,8 @@ class SimulatorWrapper:
                  web_open_browser: bool = False,
                  pose_links: dict[str, str] | None = None,
                  pose_endpoint: str = 'tcp://*:5800',
-                 pose_decimation: int = 1):
+                 pose_decimation: int = 1,
+                 odometry: bool = True):
 
         # A custom factory takes precedence over the default XBot2 bridge flag.
         self._custom_bridge = bridge_factory is not None
@@ -185,8 +199,9 @@ class SimulatorWrapper:
             rclpy.init()
             self.ros_node = Node(ros_node_name or 'simulator_wrapper_node')
             self.clock_pub = self.ros_node.create_publisher(Clock, '/clock', 1)
-            from xbot2_py_mujoco.odometry_ros import OdometryPublisher
-            self.odometry_publisher = OdometryPublisher(self.ros_node, model)
+            if odometry:
+                from xbot2_py_mujoco.odometry_ros import OdometryPublisher
+                self.odometry_publisher = OdometryPublisher(self.ros_node, model)
             latching_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.urdf_pub = self.ros_node.create_publisher(String, ros_robot_description_topic, latching_qos)
             self.srdf_pub = self.ros_node.create_publisher(String, ros_robot_description_topic + '_semantic', latching_qos)
@@ -247,6 +262,12 @@ class SimulatorWrapper:
         self.last_print_sim = self.data.time
         self.last_sim_time = self.data.time
         self.sync_error_integral = .0
+        # pacing intervals that took longer than their simulated time, and pacing sleeps that ended more than 0.1 ms
+        # late, reported with the RTF
+        self._overruns = 0
+        self._max_overrun = 0.0
+        self._oversleeps = 0
+        self._max_oversleep = 0.0
 
         # running flag
         self.running = True
@@ -457,6 +478,10 @@ class SimulatorWrapper:
         self.last_sync_wall = self.last_print_wall = now
         self.last_sync_sim = self.last_print_sim = self.data.time
         self.sync_error_integral = 0.0
+        self._overruns = 0
+        self._max_overrun = 0.0
+        self._oversleeps = 0
+        self._max_oversleep = 0.0
 
     def _can_update(self, start_advance=False):
         with self._respawn_lock:
@@ -559,7 +584,7 @@ class SimulatorWrapper:
         if self._pre_step_skipped:
             return
         self._handle_respawn_request()
-        
+
         # set initial position if sim time is 0 (first step or after reset)
         if self.data.time == 0.0 and (not self._initial_position_initialized or self.last_sim_time > 0):
             if getattr(self, 'rgbd_manager', None) is not None:
@@ -634,8 +659,19 @@ class SimulatorWrapper:
             wall_delta = now - self.last_sync_wall
             sim_delta = self.data.time - self.last_sync_sim
             sync_time = sim_delta/self.target_rtf - wall_delta + self.sync_error_integral
+            # An overrun is an interval that took longer than its simulated time; sync_time can also be negative
+            # without one, from the correction term alone
+            overrun = wall_delta - sim_delta/self.target_rtf
+            if overrun > 0:
+                self._overruns += 1
+                self._max_overrun = max(self._max_overrun, overrun)
             if sync_time > 0:
-                time.sleep(sync_time)
+                t0 = time.perf_counter()
+                precise_sleep(sync_time, PACING_SPIN_S)
+                oversleep = time.perf_counter() - t0 - sync_time
+                if oversleep > 0.0001:
+                    self._oversleeps += 1
+                    self._max_oversleep = max(self._max_oversleep, oversleep)
 
             # Mark the sync point after sleeping. If we kept the pre-sleep
             # timestamp, the next cycle would count this sleep again and skip
@@ -659,7 +695,13 @@ class SimulatorWrapper:
 
             # print rtf
             rtf = sim_delta / wall_delta if wall_delta > 0 else 0.0
-            print(f'RTF: {rtf:.3f} (Sync error: {1000*sync_error:.3f} ms, Correction: {1000*self.sync_error_integral:.3f} ms)')
+            print(f'RTF: {rtf:.3f} (Sync error: {1000*sync_error:.3f} ms, Correction: {1000*self.sync_error_integral:.3f} ms, '
+                  f'Overruns: {self._overruns}, max {1000*self._max_overrun:.3f} ms, '
+                  f'Oversleeps: {self._oversleeps}, max {1000*self._max_oversleep:.3f} ms)')
+            self._overruns = 0
+            self._max_overrun = 0.0
+            self._oversleeps = 0
+            self._max_oversleep = 0.0
             self.last_print_wall = now
             self.last_print_sim = self.data.time
             

@@ -1,3 +1,8 @@
+import os
+# NVIDIA's OpenGL driver otherwise busy-waits for vsync in the viewer's buffer swaps, keeping a CPU at 100%. The driver
+# reads it when it is loaded, so it is set before anything imports OpenGL; a value from the environment is kept.
+os.environ.setdefault('__GL_YIELD', 'USLEEP')
+
 import mujoco
 from pathlib import Path
 import subprocess
@@ -76,6 +81,7 @@ def parse_args(argv=None):
     s.add_argument('--base-velocity-plot-body', metavar='BODY',
                    help='Show linear and angular velocity plots in this body frame')
     s.add_argument('--disable-ros',           action='store_true', help='Disable ROS2 publishing')
+    s.add_argument('--disable-odometry',      action='store_true', help='Disable the ROS2 odometry of the root bodies')
     s.add_argument('--ros-node-name',         metavar='NAME', help='ROS2 node name')
     s.add_argument('--ros-topic',             metavar='TOPIC', help='ROS2 robot_description topic')
     s.add_argument('--send-state-decimation', type=int,   metavar='N',   help='Send state every N steps')
@@ -258,6 +264,7 @@ def main():
         pose_links=pose_links,
         pose_endpoint=args.pose_endpoint,
         pose_decimation=args.pose_decimation,
+        odometry=not args.disable_odometry,
     )
 
     # main simulation loop, which runs until the viewer window is closed (if enabled) or the process is killed

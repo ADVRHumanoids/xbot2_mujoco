@@ -44,6 +44,8 @@ class Viewer:
 def make_sim(monkeypatch):
     clock = Clock()
     monkeypatch.setattr(wrapper, 'time', clock)
+    # the fake clock does not advance while the pacing sleep busy-waits
+    monkeypatch.setattr(wrapper, 'PACING_SPIN_S', 0.0)
     sims = []
 
     def create(*, viewer=False, callback=None, timestep=0.002, on_launch=None, scanner=False):

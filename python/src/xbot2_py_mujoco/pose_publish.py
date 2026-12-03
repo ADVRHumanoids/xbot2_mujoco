@@ -11,16 +11,6 @@ except ImportError as e:
                       "(uv pip install -e path/to/simpleposes)") from e
 
 
-def _quat_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Hamilton product of (n, 4) wxyz quaternions."""
-    aw, ax, ay, az = a.T
-    bw, bx, by, bz = b.T
-    return np.stack([aw*bw - ax*bx - ay*by - az*bz,
-                     aw*bx + ax*bw + ay*bz - az*by,
-                     aw*by - ax*bz + ay*bw + az*bx,
-                     aw*bz + ax*by - ay*bx + az*bw], axis=1)
-
-
 class BodyPosePublisher:
     """Publishes the pose of bodies, each relative to its own reference body ("world" is the world frame)."""
 
@@ -29,12 +19,18 @@ class BodyPosePublisher:
         to, e.g. "tcp://*:5800"."""
         if not links:
             raise ValueError("no links to publish")
-        self._body_ids = np.array([self._body_id(model, link) for link in links])
-        self._ref_ids = np.array([self._body_id(model, frame) for frame in links.values()])
+        self._pairs = [(self._body_id(model, link), self._body_id(model, frame)) for link, frame in links.items()]
         # mj_step leaves in data the kinematics of the state it started from: publish() recomputes them for the
         # current state here, without touching the simulator's data
         self._model = model
         self._data = mujoco.MjData(model)
+        # buffers of poses(), which runs at every published step: MuJoCo's pose functions on them take a few
+        # microseconds per link, where numpy operations on such small arrays take several each
+        self._ref_inv_pos = np.empty(3)
+        self._ref_inv_quat = np.empty(4)
+        self._pos = np.empty(3)
+        self._quat = np.empty(4)
+        self._poses = np.empty((len(self._pairs), 7))
         self.publisher = PosePublisher(links, endpoint)
         self.endpoint = self.publisher.endpoint
 
@@ -47,11 +43,14 @@ class BodyPosePublisher:
 
     def poses(self, data: mujoco.MjData) -> np.ndarray:
         """(n_links, 7) x, y, z, qx, qy, qz, qw of each link in its reference body, from the kinematics in data."""
-        ref_mat = data.xmat[self._ref_ids].reshape(-1, 3, 3)
-        ref_quat_conj = data.xquat[self._ref_ids] * [1.0, -1.0, -1.0, -1.0]
-        pos = np.einsum('nji,nj->ni', ref_mat, data.xpos[self._body_ids] - data.xpos[self._ref_ids])
-        quat = _quat_mul(ref_quat_conj, data.xquat[self._body_ids])
-        return np.concatenate([pos, quat[:, [1, 2, 3, 0]]], axis=1)
+        for i, (body_id, ref_id) in enumerate(self._pairs):
+            mujoco.mju_negPose(self._ref_inv_pos, self._ref_inv_quat, data.xpos[ref_id], data.xquat[ref_id])
+            mujoco.mju_mulPose(self._pos, self._quat, self._ref_inv_pos, self._ref_inv_quat,
+                               data.xpos[body_id], data.xquat[body_id])
+            self._poses[i, :3] = self._pos
+            self._poses[i, 3:6] = self._quat[1:]  # MuJoCo's quaternions are w, x, y, z
+            self._poses[i, 6] = self._quat[0]
+        return self._poses.copy()
 
     def publish(self, data: mujoco.MjData):
         """Publish the poses of the current state of data (its qpos and mocap bodies), stamped with data.time."""

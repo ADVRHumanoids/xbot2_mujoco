@@ -411,8 +411,9 @@ Messages use simulation time, `world` as `header.frame_id`, and the body name
 as `child_frame_id`. Pose is expressed in world coordinates; linear and angular
 velocity are expressed in the body frame at its origin. Publishing follows
 `send_state_decimation` and works headless. Covariances retain their default
-zero values. ROS environments need `nav_msgs` installed; `ros=False` /
-`--disable-ros` disables odometry publishing.
+zero values. ROS environments need `nav_msgs` installed; `odometry=False` /
+`--disable-odometry` disables odometry publishing alone, and `ros=False` /
+`--disable-ros` all ROS publishing.
 
 # Terrain height scan
 
