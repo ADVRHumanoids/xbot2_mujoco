@@ -78,7 +78,11 @@ class SimulatorWrapper:
                  pose_links: dict[str, str] | None = None,
                  pose_endpoint: str = 'tcp://*:5800',
                  pose_decimation: int = 1,
-                 odometry: bool = True):
+                 odometry: bool = True,
+                 rgbd_ros: bool = True,
+                 srs_cameras_endpoint: str | None = None,
+                 srs_camera_sizes: dict[str | None, tuple[int, int]] | None = None,
+                 srs_camera_names: dict[str, str] | None = None):
 
         # A custom factory takes precedence over the default XBot2 bridge flag.
         self._custom_bridge = bridge_factory is not None
@@ -97,6 +101,7 @@ class SimulatorWrapper:
         validate_cameras(model, rgbd_cameras)
         self.rgbd_manager = None
         self.rgbd_publisher = None
+        self.rgbd_srs_publisher = None
 
         if (isinstance(terrain_scan_decimation, bool)
                 or not isinstance(terrain_scan_decimation, int)
@@ -217,7 +222,7 @@ class SimulatorWrapper:
                 self.terrain_scan_pub = self.ros_node.create_publisher(
                     PointCloud2, terrain_scan_topic, qos_profile_sensor_data,
                 )
-            if rgbd_cameras:
+            if rgbd_cameras and rgbd_ros:
                 from xbot2_py_mujoco.rgbd_ros import RgbdPublisher
                 self.rgbd_publisher = RgbdPublisher(self.ros_node, rgbd_cameras)
 
@@ -239,7 +244,7 @@ class SimulatorWrapper:
             if remote_control_endpoint else None
         )
 
-        # link poses over simpleposes, imported only when requested
+        # link poses over simple_robot_streams, imported only when requested
         self.pose_decimation = pose_decimation
         self.pose_publisher = None
         if pose_links:
@@ -271,8 +276,23 @@ class SimulatorWrapper:
 
         # running flag
         self.running = True
+        # The RGB-D cameras over simple_robot_streams, imported only when requested: their frames are published by
+        # the rendering thread as soon as they are rendered
+        on_frame = None
+        if srs_cameras_endpoint is not None:
+            if rgbd_cameras:
+                from xbot2_py_mujoco.rgbd_srs import RgbdSrsPublisher
+                self.rgbd_srs_publisher = RgbdSrsPublisher(model, rgbd_cameras, srs_cameras_endpoint,
+                                                           sizes=srs_camera_sizes, names=srs_camera_names)
+                on_frame = self.rgbd_srs_publisher.publish
+                cameras = ', '.join(f"{name} on {endpoint}"
+                                    for name, endpoint in self.rgbd_srs_publisher.endpoints.items())
+                print(f"[Simulator] Publishing RGB-D cameras with srs, metadata on "
+                      f"{self.rgbd_srs_publisher.metadata_endpoint}: {cameras}")
+            else:
+                print("[Simulator] Warning: srs cameras endpoint given, but the model has no RGB-D cameras")
         if rgbd_cameras:
-            self.rgbd_manager = RgbdCameraManager(model, rgbd_cameras)
+            self.rgbd_manager = RgbdCameraManager(model, rgbd_cameras, on_frame=on_frame)
             self.rgbd_manager.reset()
         self._clear_velocity_plot()
         # Finish initialization before scripts can issue commands or disturbances.
@@ -732,6 +752,9 @@ class SimulatorWrapper:
         self.clear_wrenches()
         if getattr(self, 'rgbd_manager', None) is not None:
             self.rgbd_manager.close()
+        # after the rendering thread, which publishes on it, has stopped
+        if getattr(self, 'rgbd_srs_publisher', None) is not None:
+            self.rgbd_srs_publisher.close()
         if self.remote_control is not None:
             self.remote_control.close()
         if getattr(self, 'pose_publisher', None) is not None:

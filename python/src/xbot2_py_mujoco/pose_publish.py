@@ -1,14 +1,14 @@
-"""Publishing the poses of MuJoCo bodies with simpleposes, each relative to a reference body."""
+"""Publishing the poses of MuJoCo bodies with simple_robot_streams, each relative to a reference body."""
 from __future__ import annotations
 
 import mujoco
 import numpy as np
 
 try:
-    from simpleposes import PosePublisher
+    from simple_robot_streams.poses import PosePublisher
 except ImportError as e:
-    raise ImportError("publishing link poses needs the simpleposes package "
-                      "(uv pip install -e path/to/simpleposes)") from e
+    raise ImportError("publishing link poses needs the simple_robot_streams package "
+                      "(uv pip install git+https://github.com/c-rizz/simple_robot_streams)") from e
 
 
 class BodyPosePublisher:

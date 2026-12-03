@@ -9,6 +9,7 @@ import subprocess
 import yaml
 import argparse
 import math
+import re
 import sys
 
 from xbot2_py_mujoco.mjcf_tools import MjcfGenerator
@@ -82,6 +83,8 @@ def parse_args(argv=None):
                    help='Show linear and angular velocity plots in this body frame')
     s.add_argument('--disable-ros',           action='store_true', help='Disable ROS2 publishing')
     s.add_argument('--disable-odometry',      action='store_true', help='Disable the ROS2 odometry of the root bodies')
+    s.add_argument('--disable-rgbd-ros',      action='store_true',
+                   help='Disable the ROS2 images, camera info and TF of the RGB-D cameras')
     s.add_argument('--ros-node-name',         metavar='NAME', help='ROS2 node name')
     s.add_argument('--ros-topic',             metavar='TOPIC', help='ROS2 robot_description topic')
     s.add_argument('--send-state-decimation', type=int,   metavar='N',   help='Send state every N steps')
@@ -119,15 +122,27 @@ def parse_args(argv=None):
     scan.add_argument('--no-terrain-scan-visualization', action='store_true',
                       help='Hide scan spheres while still computing terrain heights')
 
-    poses = p.add_argument_group('Link poses (simpleposes)')
+    poses = p.add_argument_group('Link poses (simple_robot_streams)')
     poses.add_argument('--pose-link', dest='pose_links', nargs=2, action='append', default=None,
                        metavar=('LINK', 'FRAME'),
                        help='Publish the pose of body LINK relative to body FRAME, "world" for the world frame '
-                            '(repeatable; needs the simpleposes package)')
+                            '(repeatable; needs the simple_robot_streams package)')
     poses.add_argument('--pose-endpoint', default='tcp://*:5800', metavar='ENDPOINT',
                        help='Address the pose publisher binds to (default: tcp://*:5800)')
     poses.add_argument('--pose-decimation', type=_positive_int, default=1, metavar='STEPS',
                        help='Publish poses every this many simulation steps (default: 1)')
+
+    srs = p.add_argument_group('RGB-D cameras over simple_robot_streams')
+    srs.add_argument('--srs-cameras', metavar='ENDPOINT',
+                     help='Publish the RGB-D cameras with simple_robot_streams, as soon as they are rendered: the '
+                          'metadata on ENDPOINT (tcp://HOST:PORT, e.g. tcp://*:5700), the cameras on the following '
+                          'ports, in the order of the <rgbd> elements')
+    srs.add_argument('--srs-camera-size', dest='srs_camera_sizes', action='append', default=None,
+                     metavar='[CAMERA=]WxH',
+                     help='Published resolution, width x height: of CAMERA, or of every camera without its own '
+                          '(repeatable; default: the render resolution)')
+    srs.add_argument('--srs-camera-name', dest='srs_camera_names', action='append', default=None,
+                     metavar='CAMERA=NAME', help='Publish CAMERA as NAME (repeatable; default: its own name)')
 
     # ros2 launch passes each $(var ...) substitution as one argument, even when
     # it is empty: drop blank arguments, so optional flags can be left empty
@@ -189,6 +204,34 @@ def _pose_links(pairs):
     return links
 
 
+def _srs_camera_sizes(values):
+    """--srs-camera-size values as {camera or None: (height, width)}."""
+    sizes = {}
+    for value in values or []:
+        camera, _, size = value.rpartition('=')
+        match = re.fullmatch(r'(\d+)x(\d+)', size)
+        if match is None or int(match.group(1)) <= 0 or int(match.group(2)) <= 0:
+            raise ValueError(f'--srs-camera-size {value}: the size must be WxH, e.g. 102x64')
+        key = camera or None
+        if key in sizes:
+            raise ValueError(f'--srs-camera-size given more than once for {camera or "all cameras"}')
+        sizes[key] = (int(match.group(2)), int(match.group(1)))
+    return sizes
+
+
+def _srs_camera_names(values):
+    """--srs-camera-name values as {camera: name}."""
+    names = {}
+    for value in values or []:
+        camera, sep, name = value.partition('=')
+        if not sep or not camera or not name:
+            raise ValueError(f'--srs-camera-name {value}: must be CAMERA=NAME')
+        if camera in names:
+            raise ValueError(f'--srs-camera-name given more than once for {camera}')
+        names[camera] = name
+    return names
+
+
 def main():
 
     args = parse_args()
@@ -203,6 +246,8 @@ def main():
         spawn_file = _detect_spawn_file(args.xml_merges)
     spawn_locations = _load_spawn_locations(spawn_file) if spawn_file is not None else None
     pose_links = _pose_links(args.pose_links)
+    srs_camera_sizes = _srs_camera_sizes(args.srs_camera_sizes)
+    srs_camera_names = _srs_camera_names(args.srs_camera_names)
 
     # create the mjcf file (xml) from the urdf, merging extra xml files and
     # finally patching the result with information from the config yaml file
@@ -265,6 +310,10 @@ def main():
         pose_endpoint=args.pose_endpoint,
         pose_decimation=args.pose_decimation,
         odometry=not args.disable_odometry,
+        rgbd_ros=not args.disable_rgbd_ros,
+        srs_cameras_endpoint=args.srs_cameras,
+        srs_camera_sizes=srs_camera_sizes,
+        srs_camera_names=srs_camera_names,
     )
 
     # main simulation loop, which runs until the viewer window is closed (if enabled) or the process is killed

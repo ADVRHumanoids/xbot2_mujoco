@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import math
 import re
 import threading
+import time
 
 import mujoco
 import numpy as np
@@ -101,6 +102,28 @@ def calibration_from_scene(scene, width, height):
     return np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]], dtype=float)
 
 
+def render_resolution(model, camera_id):
+    """(width, height) a camera is rendered at: its resolution, or 640x480 if it has none (1x1)."""
+    resolution = model.cam_resolution[camera_id]
+    if np.all(resolution == 1):
+        return 640, 480
+    return int(resolution[0]), int(resolution[1])
+
+
+def camera_intrinsics(model, camera):
+    """Intrinsics of a camera's renders at its render_resolution, as each rendered frame carries them."""
+    camera_id = model.camera(camera).id
+    width, height = render_resolution(model, camera_id)
+    data = mujoco.MjData(model)
+    mujoco.mj_forward(model, data)
+    scene = mujoco.MjvScene(model, maxgeom=1000)
+    view = mujoco.MjvCamera()
+    view.type = mujoco.mjtCamera.mjCAMERA_FIXED
+    view.fixedcamid = camera_id
+    mujoco.mjv_updateScene(model, data, mujoco.MjvOption(), None, view, mujoco.mjtCatBit.mjCAT_ALL, scene)
+    return calibration_from_scene(scene, width, height)
+
+
 class _Capture:
     """Created, used and closed exclusively by the rendering thread."""
 
@@ -110,8 +133,7 @@ class _Capture:
         self.renderers = {}
         for cfg in configs:
             camera_id = model.camera(cfg.camera).id
-            if np.all(model.cam_resolution[camera_id] == 1):
-                model.cam_resolution[camera_id] = (640, 480)
+            model.cam_resolution[camera_id] = render_resolution(model, camera_id)
         resolutions = [model.cam_resolution[model.camera(cfg.camera).id] for cfg in configs]
         model.vis.global_.offwidth = max(model.vis.global_.offwidth, max(int(r[0]) for r in resolutions))
         model.vis.global_.offheight = max(model.vis.global_.offheight, max(int(r[1]) for r in resolutions))
@@ -169,9 +191,13 @@ class RgbdCameraManager:
     Call submit/reset/poll from the physics thread. latest_frames is safe to read
     from any thread and returns independent copies. Model changes after startup
     are not propagated to the worker's private model.
+
+    on_frame(frame, wall_time), if given, is called by the rendering thread with each
+    frame as soon as it is rendered, and the time.time() at which submit() took the
+    state it shows. An exception it raises stops the worker, as a rendering error does.
     """
 
-    def __init__(self, model, configs, *, capture_factory=_Capture):
+    def __init__(self, model, configs, *, capture_factory=_Capture, on_frame=None):
         self.configs = tuple(configs)
         validate_cameras(model, self.configs)
         self._source_model = model
@@ -188,6 +214,7 @@ class RgbdCameraManager:
         self._closed = False
         self._error = None
         self._capture_factory = capture_factory
+        self._on_frame = on_frame
         self._thread = None
         if self.configs:
             self._thread = threading.Thread(target=self._run, name='mujoco-rgbd', daemon=True)
@@ -210,12 +237,13 @@ class RgbdCameraManager:
             return
         state = np.empty(self._state_size)
         mujoco.mj_getState(self._source_model, data, state, self._state_spec)
+        wall_time = time.time()
         state.flags.writeable = False
         with self._condition:
             if self._closed:
                 return
             for cfg in due:
-                self._pending[cfg.camera] = (self._epoch, state)
+                self._pending[cfg.camera] = (self._epoch, state, wall_time)
                 deadline = self._deadlines[cfg.camera]
                 self._deadlines[cfg.camera] = deadline + (math.floor((now - deadline) * cfg.rate + 1e-9) + 1) / cfg.rate
             self._condition.notify()
@@ -252,12 +280,15 @@ class RgbdCameraManager:
                     self._condition.wait_for(lambda: self._closed or self._pending)
                     if self._closed:
                         break
-                    name, (epoch, state) = self._pending.popitem(last=False)
+                    name, (epoch, state, wall_time) = self._pending.popitem(last=False)
                 frame = capture.render(name, state, self._state_spec)
                 with self._condition:
-                    if epoch == self._epoch and not self._closed:
+                    current = epoch == self._epoch and not self._closed
+                    if current:
                         self._completed[name] = frame
                         self._latest[name] = frame
+                if current and self._on_frame is not None:
+                    self._on_frame(frame, wall_time)
         except Exception as error:
             with self._condition:
                 self._error = error

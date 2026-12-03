@@ -6,8 +6,8 @@ import mujoco
 import numpy as np
 import pytest
 
-pytest.importorskip('simpleposes')
-from simpleposes import PoseSubscriber
+pytest.importorskip('simple_robot_streams')
+from simple_robot_streams.poses import PoseSubscriber
 
 from xbot2_py_mujoco import simulator_wrapper as wrapper
 from xbot2_py_mujoco.pose_publish import BodyPosePublisher
