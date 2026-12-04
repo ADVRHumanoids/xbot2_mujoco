@@ -40,6 +40,7 @@ Examples:
   mjctl torque-limits '.*_knee' --limit 40
   mjctl actuator-delay --seconds 0.02
   mjctl velocity-noise '.*_knee' --stddev 0.05
+  mjctl pose cube --position 0.6 0 -0.98 --quaternion 1 0 0 0
   mjctl restore
 
 Use 'mjctl COMMAND --help' for details. Global options go before COMMAND.
@@ -137,6 +138,24 @@ Replies are JSON. Exit codes: 0 success, 1 server/transport failure,
     noise.add_argument("--exact", dest="regex", action="store_false", default=True,
                        help="Treat joint selectors as exact names instead of regex patterns")
 
+    pose = command("pose", "Place a body moved by a free joint",
+                   "Set the world pose and velocity of a body moved by a single free joint, such "
+                   "as an object or a floating robot base. Joint positions, controls and "
+                   "simulation time are unchanged. The quaternion is normalized.",
+                   "mjctl pose cube --position 0.6 0 -0.98 --quaternion 1 0 0 0")
+    pose.add_argument("body", help="Exact body name")
+    pose.add_argument("--position", nargs=3, type=float, required=True, metavar=("X", "Y", "Z"),
+                      help="World position in meters")
+    pose.add_argument("--quaternion", nargs=4, type=float, default=[1.0, 0.0, 0.0, 0.0],
+                      metavar=("W", "X", "Y", "Z"),
+                      help="World orientation (default: identity)")
+    pose.add_argument("--linear-velocity", nargs=3, type=float, default=[0.0, 0.0, 0.0],
+                      metavar=("X", "Y", "Z"),
+                      help="World-frame linear velocity in m/s (default: zero)")
+    pose.add_argument("--angular-velocity", nargs=3, type=float, default=[0.0, 0.0, 0.0],
+                      metavar=("X", "Y", "Z"),
+                      help="World-frame angular velocity in rad/s (default: zero)")
+
     command("restore", "Restore startup properties and clear applied forces",
             "Restore all API-managed contact, body and joint limit properties to startup "
             "values, remove payloads, cancel wrenches, and clear Cartesian and generalized "
@@ -197,6 +216,15 @@ def main(argv: list[str] | None = None) -> int:
             "command": "set_velocity_feedback_noise",
             "joints": args.joints,
             "stddev": args.stddev,
+        }
+    elif args.command == "pose":
+        request = {
+            "command": "set_body_pose",
+            "body": args.body,
+            "position": args.position,
+            "quaternion": args.quaternion,
+            "linear_velocity": args.linear_velocity,
+            "angular_velocity": args.angular_velocity,
         }
     else:
         request = {"command": "restore"}

@@ -55,6 +55,22 @@ def test_model_operations_without_socket_restore_state(sim):
     assert sim.data.time == 1.2
 
 
+def test_set_body_pose_from_python_matches_mjctl_command(sim):
+    sim.data.time = .7
+    knees = sim.data.qpos[7:].copy()
+    result = sim.set_body_pose('robot', np.array([1., 2., 3.]), quaternion=(0., 0., 0., 2.),
+                               linear_velocity=[.1, 0, 0], angular_velocity=[0, 0, .5])
+    assert result['quaternion'] == [0., 0., 0., 1.]
+    np.testing.assert_allclose(sim.data.qpos[:7], [1, 2, 3, 0, 0, 0, 1])
+    # world-frame angular velocity about z, stored in the body frame of a body rotated by pi about z
+    np.testing.assert_allclose(sim.data.qvel[:6], [.1, 0, 0, 0, 0, .5], atol=1e-12)
+    np.testing.assert_allclose(sim.data.xpos[sim.model.body('robot').id], [1, 2, 3])
+    np.testing.assert_array_equal(sim.data.qpos[7:], knees)
+    assert sim.data.time == .7
+    with pytest.raises(CommandError):
+        sim.set_body_pose('left_leg', [0, 0, 0])
+
+
 def test_persistent_and_timed_wrenches_sum_and_expire(sim):
     body = sim.model.body('robot').id
     sim.apply_wrench('robot', [1, 0, 0])

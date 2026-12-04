@@ -69,6 +69,13 @@ def peer():
     (["velocity-noise", "left_knee", "--exact", "--stddev", "0"],
      {"command": "set_velocity_feedback_noise", "joints": ["left_knee"],
       "stddev": 0, "regex": False}),
+    (["pose", "cube", "--position", ".6", "0", "-.98"],
+     {"command": "set_body_pose", "body": "cube", "position": [.6, 0, -.98],
+      "quaternion": [1, 0, 0, 0], "linear_velocity": [0, 0, 0], "angular_velocity": [0, 0, 0]}),
+    (["pose", "pelvis", "--position", "0", "0", "-.55", "--quaternion", ".7", "0", "0", ".7",
+      "--linear-velocity", "1", "0", "0", "--angular-velocity", "0", "0", "2"],
+     {"command": "set_body_pose", "body": "pelvis", "position": [0, 0, -.55],
+      "quaternion": [.7, 0, 0, .7], "linear_velocity": [1, 0, 0], "angular_velocity": [0, 0, 2]}),
     (["restore"], {"command": "restore"}),
 ])
 def test_cli_sends_command_and_prints_json(peer, capsys, arguments, expected):
@@ -112,6 +119,7 @@ def test_absent_server_times_out(capsys):
     ["velocity-noise"], ["velocity-noise", "knee", "--stddev", "-1"],
     ["velocity-noise", "knee", "--stddev", "nan"],
     ["velocity-noise", "knee", "--stddev", "inf"],
+    ["pose", "cube"], ["pose", "cube", "--position", "0", "0"],
 ])
 def test_invalid_usage(arguments):
     with pytest.raises(SystemExit) as exc:
@@ -119,7 +127,7 @@ def test_invalid_usage(arguments):
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("command", [None, "friction", "wrench", "body", "payload", "torque-limits", "actuator-delay", "velocity-noise", "restore"])
+@pytest.mark.parametrize("command", [None, "friction", "wrench", "body", "payload", "torque-limits", "actuator-delay", "velocity-noise", "pose", "restore"])
 def test_help_works_without_server(command, capsys):
     with pytest.raises(SystemExit) as exc:
         main(([command] if command else []) + ["--help"])

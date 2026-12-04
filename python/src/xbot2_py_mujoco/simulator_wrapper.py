@@ -68,7 +68,15 @@ class SimulatorWrapper:
                  enable_pacing: bool = True,
                  viewer_backend: str = "native",
                  web_port: int = 0,
-                 web_open_browser: bool = False):
+                 web_open_browser: bool = False,
+                 pose_links: dict[str, str] | None = None,
+                 pose_endpoint: str = 'tcp://*:5800',
+                 pose_decimation: int = 1,
+                 odometry: bool = True,
+                 rgbd_ros: bool = True,
+                 srs_cameras_endpoint: str | None = None,
+                 srs_camera_sizes: dict[str | None, tuple[int, int]] | None = None,
+                 srs_camera_names: dict[str, str] | None = None):
 
         # A custom factory takes precedence over the default XBot2 bridge flag.
         self._custom_bridge = bridge_factory is not None
@@ -87,11 +95,16 @@ class SimulatorWrapper:
         validate_cameras(model, rgbd_cameras)
         self.rgbd_manager = None
         self.rgbd_publisher = None
+        self.rgbd_srs_publisher = None
 
         if (isinstance(terrain_scan_decimation, bool)
                 or not isinstance(terrain_scan_decimation, int)
                 or terrain_scan_decimation <= 0):
             raise ValueError("terrain_scan_decimation must be a positive integer")
+        if (isinstance(pose_decimation, bool)
+                or not isinstance(pose_decimation, int)
+                or pose_decimation <= 0):
+            raise ValueError("pose_decimation must be a positive integer")
         if terrain_scanner is not None and terrain_scanner.model is not model:
             raise ValueError("terrain_scanner must use the simulator model")
         self.terrain_scanner = terrain_scanner
@@ -176,6 +189,9 @@ class SimulatorWrapper:
                 )
             else:
                 self.viewer = launch_passive(model, self.data, key_callback=viewer_key_callback)
+                # Start with collision geoms (group 1) hidden; they can be shown from the viewer panel.
+                with self.viewer.lock():
+                    self.viewer.opt.geomgroup[1] = 0
         else:
             self.viewer : Handle = None
 
@@ -189,8 +205,9 @@ class SimulatorWrapper:
             rclpy.init()
             self.ros_node = Node(ros_node_name or 'simulator_wrapper_node')
             self.clock_pub = self.ros_node.create_publisher(Clock, '/clock', 1)
-            from xbot2_py_mujoco.odometry_ros import OdometryPublisher
-            self.odometry_publisher = OdometryPublisher(self.ros_node, model)
+            if odometry:
+                from xbot2_py_mujoco.odometry_ros import OdometryPublisher
+                self.odometry_publisher = OdometryPublisher(self.ros_node, model)
             latching_qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
             self.urdf_pub = self.ros_node.create_publisher(String, ros_robot_description_topic, latching_qos)
             self.srdf_pub = self.ros_node.create_publisher(String, ros_robot_description_topic + '_semantic', latching_qos)
@@ -226,7 +243,7 @@ class SimulatorWrapper:
                     self.imu_pubs[imu.cfg.topic] = self.ros_node.create_publisher(
                         ImuMsg, imu.cfg.topic, 10,
                     )
-            if rgbd_cameras:
+            if rgbd_cameras and rgbd_ros:
                 from xbot2_py_mujoco.rgbd_ros import RgbdPublisher
                 self.rgbd_publisher = RgbdPublisher(self.ros_node, rgbd_cameras)
 
@@ -248,6 +265,14 @@ class SimulatorWrapper:
             if remote_control_endpoint else None
         )
 
+        # link poses over simple_robot_streams, imported only when requested
+        self.pose_decimation = pose_decimation
+        self.pose_publisher = None
+        if pose_links:
+            from xbot2_py_mujoco.pose_publish import BodyPosePublisher
+            self.pose_publisher = BodyPosePublisher(self.model, pose_links, pose_endpoint)
+            print(f"[Simulator] Publishing poses of {len(pose_links)} links on {self.pose_publisher.endpoint}")
+
         # variables
         self.q_init = q_init
         self.time_start = time.perf_counter()
@@ -265,8 +290,23 @@ class SimulatorWrapper:
 
         # running flag
         self.running = True
+        # The RGB-D cameras over simple_robot_streams, imported only when requested: their frames are published by
+        # the rendering thread as soon as they are rendered
+        on_frame = None
+        if srs_cameras_endpoint is not None:
+            if rgbd_cameras:
+                from xbot2_py_mujoco.rgbd_srs import RgbdSrsPublisher
+                self.rgbd_srs_publisher = RgbdSrsPublisher(model, rgbd_cameras, srs_cameras_endpoint,
+                                                           sizes=srs_camera_sizes, names=srs_camera_names)
+                on_frame = self.rgbd_srs_publisher.publish
+                cameras = ', '.join(f"{name} on {endpoint}"
+                                    for name, endpoint in self.rgbd_srs_publisher.endpoints.items())
+                print(f"[Simulator] Publishing RGB-D cameras with srs, metadata on "
+                      f"{self.rgbd_srs_publisher.metadata_endpoint}: {cameras}")
+            else:
+                print("[Simulator] Warning: srs cameras endpoint given, but the model has no RGB-D cameras")
         if rgbd_cameras:
-            self.rgbd_manager = RgbdCameraManager(model, rgbd_cameras)
+            self.rgbd_manager = RgbdCameraManager(model, rgbd_cameras, on_frame=on_frame)
             self.rgbd_manager.reset()
         self._clear_velocity_plot()
         # Finish initialization before scripts can issue commands or disturbances.
@@ -364,6 +404,14 @@ class SimulatorWrapper:
     def set_velocity_feedback_noise(self, joints, stddev, *, regex=False):
         return self.control_request({'command': 'set_velocity_feedback_noise',
                                      'joints': self._selectors(joints), 'stddev': stddev, 'regex': regex})
+
+    def set_body_pose(self, body_name, position, quaternion=(1., 0., 0., 0.),
+                      linear_velocity=(0., 0., 0.), angular_velocity=(0., 0., 0.)):
+        """Place a body moved by a single free joint at a world pose (quaternion w, x, y, z), with world-frame
+        linear (m/s) and angular (rad/s) velocities. Joint positions, controls and time are unchanged."""
+        return self.control_request({'command': 'set_body_pose', 'body': body_name, 'position': position,
+                                     'quaternion': quaternion, 'linear_velocity': linear_velocity,
+                                     'angular_velocity': angular_velocity})
 
     def restore(self):
         """Restore mjctl-managed startup properties and clear applied forces, preserving state."""
@@ -565,7 +613,7 @@ class SimulatorWrapper:
         if self._pre_step_skipped:
             return
         self._handle_respawn_request()
-        
+
         # set initial position if sim time is 0 (first step or after reset)
         if self.data.time == 0.0 and (not self._initial_position_initialized or self.last_sim_time > 0):
             if getattr(self, 'rgbd_manager', None) is not None:
@@ -643,6 +691,9 @@ class SimulatorWrapper:
                 from xbot2_py_mujoco.terrain_scan_ros import pointcloud_from_scan
                 frame_id = self.model.body(self.terrain_scanner.body_id).name
                 self.terrain_scan_pub.publish(pointcloud_from_scan(self.terrain_scan, frame_id))
+        if (self.pose_publisher is not None
+                and self.iter_counter % self.pose_decimation == 0):
+            self.pose_publisher.publish(self.data)
         if self.iter_counter % self.send_state_decimation == 0:
             if self.xbot2_bridge is not None:
                 self.xbot2_bridge.send_state()
@@ -702,8 +753,13 @@ class SimulatorWrapper:
         self.clear_wrenches()
         if getattr(self, 'rgbd_manager', None) is not None:
             self.rgbd_manager.close()
+        # after the rendering thread, which publishes on it, has stopped
+        if getattr(self, 'rgbd_srs_publisher', None) is not None:
+            self.rgbd_srs_publisher.close()
         if self.remote_control is not None:
             self.remote_control.close()
+        if getattr(self, 'pose_publisher', None) is not None:
+            self.pose_publisher.close()
         if self.viewer is not None:
             self.viewer.close()
         if self.xbot2_bridge is not None:

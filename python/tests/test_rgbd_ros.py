@@ -85,7 +85,7 @@ def test_simulator_camera_lifecycle_ros_optional_pause_and_respawn(monkeypatch, 
     frames = []
     made = []
     class Manager:
-        def __init__(self, model, configs):
+        def __init__(self, model, configs, on_frame=None):
             self.submitted = self.resets = 0
             self.closed = False
             self.latest_frames = {'front': frame()}

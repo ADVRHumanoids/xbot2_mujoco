@@ -36,7 +36,27 @@ except ImportError:
 class MjXbot2Bridge:
 
     def __init__(self, name: str, model: mujoco.MjModel, data: mujoco.MjData,
-                 socket_path: str = None, actuator_delay_s: float = 0.0):
+                 socket_path: str = None, actuator_delay_s: float = 0.0, server=None):
+        """Bridge a MuJoCo model to an XBot2 controller.
+
+        Parameters
+        ----------
+        name : str
+            Name used to create the BridgeServer. Unused if server is given.
+        model : mujoco.MjModel
+            MuJoCo model to bridge.
+        data : mujoco.MjData
+            MuJoCo data associated with model.
+        socket_path : str, optional
+            Socket path used to create the BridgeServer. Unused if server is given.
+        actuator_delay_s : float
+            Delay applied to the actuator commands, in seconds.
+        server : optional
+            Server to be used in place of the default BridgeServer. It must implement what BridgeServer offers:
+            receive(), which tells whether a new command is available; command.joints (q, dq, tau, k and d, one value
+            per joint in the order of joint_names); command.stamp_rx_feedback (0 when unknown); send_state(state);
+            close().
+        """
 
         self.set_actuator_delay(actuator_delay_s)
         self.initial_actuator_delay_s = self.actuator_delay_s
@@ -70,6 +90,20 @@ class MjXbot2Bridge:
             for a in self.model_act_handles
         ]
 
+        # Indices into the model and data arrays, so that send_state() and apply_due_commands() read and write all
+        # joints with a few array operations: going through the handles above takes a call per joint and field.
+        joint_ids = np.array([self.model.joint(jn).id for jn in self.joint_names], dtype=int)
+        self._qpos_adr = self.model.jnt_qposadr[joint_ids]
+        self._dof_adr = self.model.jnt_dofadr[joint_ids]
+        self._actuated = np.array([a is not None for a in self.model_act_handles], dtype=bool)
+        act_ids = np.array([a.id if a is not None else -1 for a in self.model_act_handles], dtype=int)
+        # the joints that have an actuator: all of them (as a slice, which indexes without copying), or a mask
+        self._actuated_joints = slice(None) if self._actuated.all() else self._actuated
+        self._act_ids = act_ids[self._actuated_joints]
+        self._velocity_integral = np.array(self.velocity_integral, dtype=bool)
+        # joints whose qref is the last commanded one rather than their actuator's control
+        self._qref_from_command = self._velocity_integral | ~self._actuated
+
         # save last received command
         self.qref = [float(j.qpos[0]) if self.velocity_integral[i] else float(a.ctrl[0])
                      for i, (j, a) in enumerate(zip(self.joint_handles, self.act_handles))]
@@ -78,7 +112,8 @@ class MjXbot2Bridge:
         self.reset_velocity_integrators()
 
         # create bridge server
-        self.bridge_server = BridgeServer(name, socket_path, self.joint_names, self.imu_names)
+        self.bridge_server = (server if server is not None
+                              else BridgeServer(name, socket_path, self.joint_names, self.imu_names))
 
         # diagnostics
         self._last_stamp_us = 0.
@@ -102,9 +137,17 @@ class MjXbot2Bridge:
             delay_us -= (1 << 20)  # signed wraparound correction
         return delay_us, stamp_us
 
-    def send_state(self):
+    def _per_joint(self, per_actuator: np.ndarray) -> np.ndarray:
+        """The value of each joint's actuator in per_actuator, and 0 for a joint without one."""
+        if isinstance(self._actuated_joints, slice):
+            return per_actuator[self._act_ids]
+        values = np.zeros(len(self.joint_names))
+        values[self._actuated_joints] = per_actuator[self._act_ids]
+        return values
 
-        velocity = np.array([float(jh.qvel[0]) for jh in self.joint_handles])
+    def send_state(self):
+        # A joint without an actuator reports k = d = 0 and its last commanded qref
+        velocity = self.data.qvel[self._dof_adr]
         noisy = self.velocity_feedback_noise_std > 0
         if noisy.any():
             velocity[noisy] += self._noise_rng.normal(
@@ -112,13 +155,12 @@ class MjXbot2Bridge:
             )
 
         joint_state = JointState(
-            q=[float(jh.qpos[0]) for jh in self.joint_handles],
-            dq=velocity.tolist(),
-            tau=[float(jh.qfrc_actuator[0]) for jh in self.joint_handles],
-            k=[float(self.model_act_handles[i].gainprm[0]) for i in range(len(self.joint_names))],
-            d=[float(-self.model_act_handles[i].biasprm[2]) for i in range(len(self.joint_names))],
-            qref=[self.qref[i] if self.velocity_integral[i] else float(a.ctrl[0])
-                  for i, a in enumerate(self.act_handles)],
+            q=self.data.qpos[self._qpos_adr],
+            dq=velocity,
+            tau=self.data.qfrc_actuator[self._dof_adr],
+            k=self._per_joint(self.model.actuator_gainprm[:, 0]),
+            d=self._per_joint(-self.model.actuator_biasprm[:, 2]),
+            qref=np.where(self._qref_from_command, self.qref, self._per_joint(self.data.ctrl)),
             vref=self.vref,
             tauref=self.tauref
         )
@@ -219,29 +261,26 @@ class MjXbot2Bridge:
         self.vref = command.dq
         self.tauref = command.tau
         
+        # Only the joints that have an actuator
+        joints = self._actuated_joints
+        q = np.array(command.q)[joints]
+        dq = np.array(command.dq)[joints]
+        tau = np.array(command.tau)[joints]
+        k = np.array(command.k)[joints]
+        d = np.array(command.d)[joints]
+
         # A position actuator takes qref; intvelocity integrates the velocity
         # reference internally, so its control is vref.
-        for i, act in enumerate(self.act_handles):
-            if act is None:
-                continue
-            act.ctrl = command.dq[i] if self.velocity_integral[i] else command.q[i]
+        self.data.ctrl[self._act_ids] = np.where(self._velocity_integral[joints], dq, q)
 
         # Position: tau = tau_ff + k*(qref-q) + d*(vref-v).
         # Intvelocity: tau = tau_ff + k*integral(vref-v) + d*(vref-v),
         # provided its activation was initialized to the joint position.
         # Both use the same affine gain/bias parameters; only ctrl differs.
-        for i, model_act in enumerate(self.model_act_handles):
-            if model_act is None:
-                continue
-            dq = command.dq[i]
-            tau = command.tau[i]
-            k = command.k[i]
-            d = command.d[i]
-
-            model_act.biasprm[0] = d*dq + tau  # feedforward 
-            model_act.biasprm[1] = -k 
-            model_act.biasprm[2] = -d
-            model_act.gainprm[0] = k
+        self.model.actuator_biasprm[self._act_ids, 0] = d*dq + tau  # feedforward
+        self.model.actuator_biasprm[self._act_ids, 1] = -k
+        self.model.actuator_biasprm[self._act_ids, 2] = -d
+        self.model.actuator_gainprm[self._act_ids, 0] = k
 
         return True
 

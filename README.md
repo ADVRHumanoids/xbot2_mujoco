@@ -160,6 +160,13 @@ are lazy, so custom bridges do not require those packages at runtime.
 Remote actuator-delay/noise tuning is available only if the selected bridge
 implements those additional actuator-tuning methods.
 
+To drive the XBot2 actuator model (command delay, impedance gains, velocity
+integrators, velocity feedback noise) from the same process, a factory can
+return `MjXbot2Bridge(name, model, data, server=server)`: `server` replaces the
+`BridgeServer` and provides `receive()`, `command.joints` (`q`, `dq`, `tau`,
+`k`, `d` in the order of the bridge's `joint_names`),
+`command.stamp_rx_feedback`, `send_state(state)` and `close()`.
+
 ## Viewer pause controls
 
 The default viewer key callback handles **Space** to pause/resume and **Right
@@ -411,8 +418,9 @@ Messages use simulation time, `world` as `header.frame_id`, and the body name
 as `child_frame_id`. Pose is expressed in world coordinates; linear and angular
 velocity are expressed in the body frame at its origin. Publishing follows
 `send_state_decimation` and works headless. Covariances retain their default
-zero values. ROS environments need `nav_msgs` installed; `ros=False` /
-`--disable-ros` disables odometry publishing.
+zero values. ROS environments need `nav_msgs` installed; `odometry=False` /
+`--disable-odometry` disables odometry publishing alone, and `ros=False` /
+`--disable-ros` all ROS publishing.
 
 # ROS 2 IMU
 
@@ -471,7 +479,10 @@ observations. No lidar or MJCF sensor configuration is needed:
 collisions. Both groups are excluded from raycasting, so they can still be
 hidden independently in the viewer. Assign terrain and any obstacles to scan to
 group **2** (or another included group). Configure these groups in your MJCF;
-the scanner does not assign or change them. The terrain generator utility
+the scanner does not assign or change them. A robot given as URDF gets these
+groups from `MjcfGenerator`: visual geoms in group 0, collision geoms in group 1,
+and the collision geoms of links without visuals in group 0, so cameras rendering
+groups 0 and 2 still draw them. The viewer starts with group 1 hidden. The terrain generator utility
 assigns group **2** to generated terrain geoms, including outer borders, through
 its `terrain` default class. For example:
 
@@ -609,6 +620,7 @@ sim.add_payload('base_link', mass=5, position=[.2, 0, .1])
 sim.set_joint_torque_limits('.*_knee', 40, regex=True)
 sim.set_actuator_delay(.02)
 sim.set_velocity_feedback_noise('.*_knee', .05, regex=True)
+sim.set_body_pose('base_link', [0, 0, .5], quaternion=[1, 0, 0, 0])
 sim.apply_wrench('base_link', force=[100, 0, 0], torque=[0, 0, 5],
                  frame='local', duration=.25)
 sim.clear_wrenches('base_link')
@@ -671,6 +683,7 @@ reply. Start the simulator with remote control enabled as shown below, then run
 | `torque-limits` | `JOINT... --limit VALUE [--exact]` | Set a non-negative symmetric net actuator limit in Nm for hinges or N for slides. Zero disables output. Joint selectors are full-name regex by default. |
 | `actuator-delay` | `--seconds SEC` | Set the selected bridge's uniform command delay in non-negative simulation seconds. Zero disables it. Pending commands keep their deadlines. |
 | `velocity-noise` | `JOINT... --stddev VALUE [--exact]` | Add independent Gaussian noise to joint velocity feedback used by the selected bridge. Standard deviation is in rad/s for hinges and m/s for slides; zero disables it. Joint selectors are full-name regex by default. |
+| `pose` | `BODY --position X Y Z [--quaternion W X Y Z] [--linear-velocity X Y Z] [--angular-velocity X Y Z]` | Place a body moved by a single free joint (an object, or a floating robot base) at a world pose in meters, with world-frame velocities in m/s and rad/s. The orientation defaults to identity and is normalized, the velocities default to zero. Joint positions, controls and simulation time are unchanged. JSON command `set_body_pose`. |
 | `restore` | None | Restore API-managed startup properties and actuator delay, clear velocity feedback noise, remove payloads, cancel wrenches, and clear all applied forces without resetting simulation state. |
 
 Body selectors use exact names by default; `--regex` enables Python regular

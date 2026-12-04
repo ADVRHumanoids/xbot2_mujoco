@@ -75,6 +75,7 @@ def test_load_spawn_locations_rejects_invalid_shape(tmp_path):
     (None, [0.0, 0.0, 1.0]),
 ])
 def test_startup_sets_spawn_before_viewer_and_bridge(monkeypatch, spawn_locations, expected_position):
+    from contextlib import nullcontext
     from types import SimpleNamespace
     from xbot2_py_mujoco import simulator_wrapper as wrapper
 
@@ -84,9 +85,12 @@ def test_startup_sets_spawn_before_viewer_and_bridge(monkeypatch, spawn_location
     )
     observed = []
 
+    viewer = SimpleNamespace(close=lambda: None, lock=nullcontext,
+                             opt=SimpleNamespace(geomgroup=np.ones(6, dtype=np.uint8)))
+
     def launch(model, data, **kwargs):
         observed.append(data.qpos[:3].copy())
-        return SimpleNamespace(close=lambda: None)
+        return viewer
 
     def bridge(**kwargs):
         observed.append(kwargs['data'].qpos[:3].copy())
@@ -102,6 +106,8 @@ def test_startup_sets_spawn_before_viewer_and_bridge(monkeypatch, spawn_location
         assert len(observed) == 2
         for position in observed:
             np.testing.assert_allclose(position, expected_position)
+        # collision geoms (group 1) start hidden, the others visible
+        assert viewer.opt.geomgroup.tolist() == [1, 0, 1, 1, 1, 1]
     finally:
         sim.close()
 
@@ -201,6 +207,13 @@ def test_cli_rejects_invalid_terrain_scan_values(options):
     with pytest.raises(SystemExit) as exc:
         parse_args(options)
     assert exc.value.code == 2
+
+
+def test_parse_args_ignores_blank_arguments(monkeypatch):
+    args = parse_args(['--urdf', 'robot.urdf', '', ' ', '--headless', '\n'])
+    assert args.urdf == 'robot.urdf' and args.headless
+    monkeypatch.setattr('sys.argv', ['simulate.py', '--urdf', 'robot.urdf', '', '  '])
+    assert parse_args().urdf == 'robot.urdf'
 
 
 def test_base_velocity_plot_cli_defaults():

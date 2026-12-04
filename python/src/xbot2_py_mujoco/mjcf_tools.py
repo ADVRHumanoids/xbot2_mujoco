@@ -1,6 +1,12 @@
 import os 
 import shutil
-from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
+try:
+    from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
+except ImportError: # without ROS 2: only package:// URIs need it, and none can be found
+    get_package_share_directory = None
+
+    class PackageNotFoundError(KeyError):
+        pass
 from lxml import etree
 from copy import deepcopy
 from pathlib import Path
@@ -60,12 +66,26 @@ class MjcfGenerator:
             self.mj_xml_tree = etree.fromstring(mj_xml)
             mujoco_tag = self.mj_xml_tree.xpath('/mujoco')[0]
             etree.strip_tags(self.mj_xml_tree, etree.Comment)
+        MjcfGenerator._assign_geom_groups(self.mj_xml_tree)
 
         # add compiler directives
         compiler = etree.Element("compiler")
         compiler.attrib['meshdir'] = self.mj_xml_dir
         compiler.attrib['texturedir'] = self.mj_xml_dir
         mujoco_tag.append(compiler)
+
+
+    @staticmethod
+    def _assign_geom_groups(tree):
+        """Put the geoms of the URDF import in this package's groups: visual geoms (contype and
+        conaffinity 0) in group 0, collision geoms in group 1. The collision geoms of a body without
+        visual geoms go in group 0 too, so that the link is still drawn where only visuals are."""
+        for body in tree.iter('body'):
+            geoms = body.findall('geom')
+            visual = [g.get('contype') == '0' and g.get('conaffinity') == '0' for g in geoms]
+            has_visual = any(visual)
+            for geom, is_visual in zip(geoms, visual):
+                geom.set('group', '0' if is_visual or not has_visual else '1')
 
 
     def merge_xml(self, xml_str: str | Path):
@@ -130,6 +150,8 @@ class MjcfGenerator:
     def _uri_to_path(uri):
         """Filesystem path of a package://, file:// or plain path URI."""
         if uri.startswith('package://'):
+            if get_package_share_directory is None:
+                raise PackageNotFoundError(f'Resolving {uri} needs ament_index_python (ROS 2)')
             pkg_name, relative_path = uri[len('package://'):].split('/', 1)
             return os.path.join(get_package_share_directory(pkg_name), relative_path)
         if uri.startswith('file://'):

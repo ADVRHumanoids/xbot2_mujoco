@@ -432,6 +432,45 @@ def test_sensor_types(mj_model):
 
 
 
+# ---------------------------------------------------------------------------
+# Geom groups of the URDF import
+# ---------------------------------------------------------------------------
+
+def _is_visual(model, geom_id):
+    return model.geom_contype[geom_id] == 0 and model.geom_conaffinity[geom_id] == 0
+
+
+def test_urdf_visual_geoms_in_group_0_collision_geoms_in_group_1(urdf_str):
+    gen = MjcfGenerator(name='quadruped', urdf_str=urdf_str)
+    model = mujoco.MjModel.from_xml_string(gen.generate_mjcf_string())
+    visual = [_is_visual(model, i) for i in range(model.ngeom)]
+    assert any(visual) and not all(visual)
+    for i, is_visual in enumerate(visual):
+        assert model.geom_group[i] == (0 if is_visual else 1), f'geom {i}'
+
+
+def test_urdf_collision_only_link_in_group_0(urdf_str):
+    tree = etree.fromstring(urdf_str.encode())
+    link = tree.xpath('//link[@name="fl_foot_link"]')[0]
+    link.remove(link.find('visual'))
+    gen = MjcfGenerator(name='quadruped', urdf_str=etree.tostring(tree).decode())
+    model = mujoco.MjModel.from_xml_string(gen.generate_mjcf_string())
+    body_id = model.body('fl_foot_link').id
+    geoms = [i for i in range(model.ngeom) if model.geom_bodyid[i] == body_id]
+    assert geoms
+    for i in geoms:
+        assert not _is_visual(model, i)
+        assert model.geom_group[i] == 0
+
+
+def test_urdf_geom_groups_keep_collision_settings(urdf_str):
+    gen = MjcfGenerator(name='quadruped', urdf_str=urdf_str)
+    model = mujoco.MjModel.from_xml_string(gen.generate_mjcf_string())
+    imported = mujoco.MjModel.from_xml_path(gen.mj_urdf_path)
+    assert model.geom_contype.tolist() == imported.geom_contype.tolist()
+    assert model.geom_conaffinity.tolist() == imported.geom_conaffinity.tolist()
+
+
 def test_unused_sdf_asset_removed_without_changing_physics(gen):
     import numpy as np
     gen.merge_xml('''<mujoco>
@@ -478,6 +517,21 @@ def test_sdf_cleanup_keeps_instance_used_by_geom(gen):
     gen._finalize_xml()
     assert not gen.mj_xml_tree.xpath('./asset/mesh[@name="unused"]')
     assert gen.mj_xml_tree.xpath('./extension/plugin/instance[@name="kept"]')
+
+
+def test_generation_without_package_uris_needs_no_ros():
+    # ament_index_python is needed only to resolve package:// URIs
+    script = f'''
+import sys
+sys.modules["ament_index_python"] = None
+from xbot2_py_mujoco.mjcf_tools import MjcfGenerator
+gen = MjcfGenerator(name="robot", urdf_str="""<robot name="robot"><link name="base"/></robot>""")
+gen.merge_xml("<mujoco><worldbody/></mujoco>")
+gen.generate_mjcf_string()
+'''
+    import subprocess, sys
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 # ---------------------------------------------------------------------------

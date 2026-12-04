@@ -84,8 +84,8 @@ def test_only_roots_with_degrees_of_freedom_are_published(joint):
     assert len(topics['/body_1/odom']) == 1
 
 
-@pytest.mark.parametrize('ros', [False, True])
-def test_simulator_odometry_follows_state_decimation_and_pause(monkeypatch, ros):
+@pytest.mark.parametrize('ros, odometry', [(False, True), (True, True), (True, False)])
+def test_simulator_odometry_follows_state_decimation_and_pause(monkeypatch, ros, odometry):
     import rclpy
     import rclpy.node
     from xbot2_py_mujoco import simulator_wrapper
@@ -104,21 +104,24 @@ def test_simulator_odometry_follows_state_decimation_and_pause(monkeypatch, ros)
                                         close=lambda: None))
     model, _ = scene()
     sim = simulator_wrapper.SimulatorWrapper(
-        model, viewer=False, ros=ros, send_state_decimation=2, target_rtf=1e9,
+        model, viewer=False, ros=ros, send_state_decimation=2, target_rtf=1e9, odometry=odometry,
     )
+    publishes = ros and odometry
     try:
         sim.run()
-        if ros:
+        if publishes:
             assert not topics['/robot/odom']
         sim.run()
-        if ros:
+        if publishes:
             assert len(topics['/robot/odom']) == 1
             assert topics['/robot/odom'][0].header.stamp == topics['/clock'][-1].clock
+        elif ros:
+            assert '/robot/odom' not in topics and topics['/clock'] and sim.odometry_publisher is None
         else:
             assert not topics and sim.odometry_publisher is None
         sim.set_paused()
         sim.run()
-        if ros:
+        if publishes:
             assert len(topics['/robot/odom']) == 1
     finally:
         sim.close()

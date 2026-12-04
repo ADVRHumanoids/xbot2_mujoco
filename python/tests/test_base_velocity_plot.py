@@ -66,7 +66,7 @@ def test_history_limits_duplicate_times_and_time_reversal():
 def simulator(monkeypatch, viewer=True, body='pelvis'):
     fake_viewer = SimpleNamespace(
         viewport=mujoco.MjrRect(0, 0, 800, 600), user_scn=mujoco.MjvScene(),
-        lock=nullcontext, sync=lambda **kwargs: None, is_running=lambda: True,
+        opt=SimpleNamespace(geomgroup=np.ones(6, dtype=np.uint8)), lock=nullcontext, sync=lambda **kwargs: None, is_running=lambda: True,
         set_figures=lambda figures: calls.append(figures), close=lambda: None)
     calls = []
     monkeypatch.setattr(wrapper, 'launch_passive', lambda *a, **kw: fake_viewer)
