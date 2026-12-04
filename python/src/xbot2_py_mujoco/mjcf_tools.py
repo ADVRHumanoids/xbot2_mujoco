@@ -1,12 +1,16 @@
 import os 
 import shutil
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from lxml import etree
 from copy import deepcopy
 from pathlib import Path
 
 import mujoco
 from xbot2_py_mujoco.rgbd import RgbdCameraCfg, validate_cameras
+
+# Mesh formats MuJoCo loads
+MESH_FORMATS = ('.stl', '.obj', '.msh')
+
 
 class MjcfGenerator:
     
@@ -115,12 +119,67 @@ class MjcfGenerator:
         return model, data
 
 
+    @staticmethod
+    def _uri_to_path(uri):
+        """Filesystem path of a package://, file:// or plain path URI."""
+        if uri.startswith('package://'):
+            pkg_name, relative_path = uri[len('package://'):].split('/', 1)
+            return os.path.join(get_package_share_directory(pkg_name), relative_path)
+        if uri.startswith('file://'):
+            return uri[len('file://'):]
+        return uri
+
+
+    @staticmethod
+    def _replace_unsupported_meshes(tree):
+        """Use a same-name sibling MuJoCo loads (e.g. a .dae's .stl), else drop the visual or
+        collision."""
+        for mesh in tree.xpath('//visual/geometry/mesh[@filename] | //collision/geometry/mesh[@filename]'):
+            uri = mesh.get('filename')
+            stem, ext = os.path.splitext(uri)
+            if ext.lower() in MESH_FORMATS:
+                continue
+            sibling = None
+            for candidate in MESH_FORMATS:
+                try:
+                    found = os.path.isfile(MjcfGenerator._uri_to_path(stem + candidate))
+                except PackageNotFoundError:
+                    found = False
+                if found:
+                    sibling = stem + candidate
+                    break
+            if sibling is not None:
+                mesh.set('filename', sibling)
+                continue
+            element = mesh.getparent().getparent()  # <visual> or <collision>
+            print(f'[MjcfGenerator] warning: MuJoCo cannot load mesh {uri}, dropping its <{element.tag}>')
+            element.getparent().remove(element)
+
+
+    @staticmethod
+    def _drop_degenerate_primitives(tree):
+        """Drop the visual or collision of a zero-size primitive (e.g. a <sphere radius="0"/>
+        placeholder)."""
+        for shape in tree.xpath('//visual/geometry/*[self::box or self::cylinder or self::sphere]'
+                                ' | //collision/geometry/*[self::box or self::cylinder or self::sphere]'):
+            values = [float(v) for a in ('size', 'radius', 'length') for v in shape.get(a, '1').split()]
+            if min(values) > 0:
+                continue
+            element = shape.getparent().getparent()  # <visual> or <collision>
+            link = element.getparent()
+            print(f'[MjcfGenerator] warning: zero-size <{shape.tag}> in link {link.get("name")}, '
+                  f'dropping its <{element.tag}>')
+            link.remove(element)
+
+
     def _preprocess_urdf(XML):
         # lxml requires bytes when XML includes an encoding declaration.
         if isinstance(XML, str):
             XML = XML.encode("utf-8")
         tree = etree.fromstring(XML)
         etree.strip_tags(tree, etree.Comment)
+        MjcfGenerator._replace_unsupported_meshes(tree)
+        MjcfGenerator._drop_degenerate_primitives(tree)
         robot = tree.xpath('/robot')[0]
         mujoco = etree.Element("mujoco")
         compiler = etree.Element("compiler")
@@ -140,9 +199,7 @@ class MjcfGenerator:
         assets = tree.xpath('//mesh[@filename] | //texture[@filename]')
         for seq_id, asset in enumerate(assets):
             uri = asset.get('filename')
-            if uri.startswith('package://'):
-                pkg_name, relative_path = uri[len('package://'):].split('/', 1)
-                uri = os.path.join(get_package_share_directory(pkg_name), relative_path)
+            uri = MjcfGenerator._uri_to_path(uri)
 
             if not os.path.isfile(uri):
                 raise FileNotFoundError(f'Asset not found: {uri}')
