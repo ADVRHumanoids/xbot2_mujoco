@@ -435,3 +435,18 @@ def test_sdf_cleanup_keeps_instance_used_by_geom(gen):
     gen._finalize_xml()
     assert not gen.mj_xml_tree.xpath('./asset/mesh[@name="unused"]')
     assert gen.mj_xml_tree.xpath('./extension/plugin/instance[@name="kept"]')
+
+
+def test_generation_without_package_uris_needs_no_ros():
+    # ament_index_python is needed only to resolve package:// URIs
+    script = f'''
+import sys
+sys.modules["ament_index_python"] = None
+from xbot2_py_mujoco.mjcf_tools import MjcfGenerator
+gen = MjcfGenerator(name="robot", urdf_str="""<robot name="robot"><link name="base"/></robot>""")
+gen.merge_xml("<mujoco><worldbody/></mujoco>")
+gen.generate_mjcf_string()
+'''
+    import subprocess, sys
+    result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr

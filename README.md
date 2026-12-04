@@ -160,6 +160,13 @@ are lazy, so custom bridges do not require those packages at runtime.
 Remote actuator-delay/noise tuning is available only if the selected bridge
 implements those additional actuator-tuning methods.
 
+To drive the XBot2 actuator model (command delay, impedance gains, velocity
+integrators, velocity feedback noise) from the same process, a factory can
+return `MjXbot2Bridge(name, model, data, server=server)`: `server` replaces the
+`BridgeServer` and provides `receive()`, `command.joints` (`q`, `dq`, `tau`,
+`k`, `d` in the order of the bridge's `joint_names`),
+`command.stamp_rx_feedback`, `send_state(state)` and `close()`.
+
 ## Viewer pause controls
 
 The default viewer key callback handles **Space** to pause/resume and **Right

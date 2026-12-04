@@ -1,6 +1,9 @@
 import os 
 import shutil
-from ament_index_python.packages import get_package_share_directory
+try:
+    from ament_index_python.packages import get_package_share_directory
+except ImportError: # without ROS 2: only package:// URIs need it
+    get_package_share_directory = None
 from lxml import etree
 from copy import deepcopy
 from pathlib import Path
@@ -154,6 +157,8 @@ class MjcfGenerator:
         for seq_id, asset in enumerate(assets):
             uri = asset.get('filename')
             if uri.startswith('package://'):
+                if get_package_share_directory is None:
+                    raise ImportError(f'Resolving {uri} needs ament_index_python (ROS 2)')
                 pkg_name, relative_path = uri[len('package://'):].split('/', 1)
                 uri = os.path.join(get_package_share_directory(pkg_name), relative_path)
 

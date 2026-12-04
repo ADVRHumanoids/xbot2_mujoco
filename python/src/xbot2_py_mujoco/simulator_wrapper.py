@@ -715,9 +715,9 @@ class SimulatorWrapper:
 
             # print rtf
             rtf = sim_delta / wall_delta if wall_delta > 0 else 0.0
-            print(f'RTF: {rtf:.3f} (Sync error: {1000*sync_error:.3f} ms, Correction: {1000*self.sync_error_integral:.3f} ms, '
-                  f'Overruns: {self._overruns}, max {1000*self._max_overrun:.3f} ms, '
-                  f'Oversleeps: {self._oversleeps}, max {1000*self._max_oversleep:.3f} ms)')
+            print(f'RTF: {rtf:.3f} (Sync error: {1000*sync_error: .3f} ms, Correction: {1000*self.sync_error_integral: .3f} ms, '
+                  f'Overruns: {self._overruns}, max {1000*self._max_overrun: .3f} ms, '
+                  f'Oversleeps: {self._oversleeps}, max {1000*self._max_oversleep: .3f} ms)')
             self._overruns = 0
             self._max_overrun = 0.0
             self._oversleeps = 0

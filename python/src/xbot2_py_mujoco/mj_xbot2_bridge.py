@@ -35,7 +35,27 @@ except ImportError:
 class MjXbot2Bridge:
 
     def __init__(self, name: str, model: mujoco.MjModel, data: mujoco.MjData,
-                 socket_path: str = None, actuator_delay_s: float = 0.0):
+                 socket_path: str = None, actuator_delay_s: float = 0.0, server=None):
+        """Bridge a MuJoCo model to an XBot2 controller.
+
+        Parameters
+        ----------
+        name : str
+            Name used to create the BridgeServer. Unused if server is given.
+        model : mujoco.MjModel
+            MuJoCo model to bridge.
+        data : mujoco.MjData
+            MuJoCo data associated with model.
+        socket_path : str, optional
+            Socket path used to create the BridgeServer. Unused if server is given.
+        actuator_delay_s : float
+            Delay applied to the actuator commands, in seconds.
+        server : optional
+            Server to be used in place of the default BridgeServer. It must implement what BridgeServer offers:
+            receive(), which tells whether a new command is available; command.joints (q, dq, tau, k and d, one value
+            per joint in the order of joint_names); command.stamp_rx_feedback (0 when unknown); send_state(state);
+            close().
+        """
 
         self.set_actuator_delay(actuator_delay_s)
         self.initial_actuator_delay_s = self.actuator_delay_s
@@ -90,7 +110,8 @@ class MjXbot2Bridge:
         self.reset_velocity_integrators()
 
         # create bridge server
-        self.bridge_server = BridgeServer(name, socket_path, self.joint_names, self.imu_names)
+        self.bridge_server = (server if server is not None
+                              else BridgeServer(name, socket_path, self.joint_names, self.imu_names))
 
         # diagnostics
         self._last_stamp_us = 0.

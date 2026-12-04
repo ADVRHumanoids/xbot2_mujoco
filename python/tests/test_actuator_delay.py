@@ -140,3 +140,23 @@ def test_multiple_due_commands_apply_only_the_newest(monkeypatch):
 def test_invalid_bridge_delay(monkeypatch, value):
     with pytest.raises(ValueError, match='finite and non-negative'):
         make_bridge(monkeypatch, delay=value)
+
+
+def test_injected_server_replaces_bridge_server(monkeypatch):
+    monkeypatch.setattr(mj_xbot2_bridge, 'BridgeServer', lambda *args: pytest.fail('BridgeServer created'))
+    model = mujoco.MjModel.from_xml_string('''<mujoco>
+      <worldbody><body><joint name="hinge" type="hinge"/>
+        <geom type="sphere" size=".1" mass="1"/></body></worldbody>
+      <actuator><position name="hinge" joint="hinge" kp="10" kv="2"/></actuator>
+    </mujoco>''')
+    commands = SimpleNamespace(q=[0.0], dq=[0.0], tau=[0.0], k=[10.0], d=[2.0])
+    server = SimpleNamespace(command=SimpleNamespace(joints=commands, stamp_rx_feedback=0), states=[])
+    server.receive = lambda: True
+    server.send_state = lambda state: server.states.append(state)
+    bridge = mj_xbot2_bridge.MjXbot2Bridge('test', model, mujoco.MjData(model), server=server)
+    assert bridge.bridge_server is server
+    set_command(commands, 1.0)
+    assert bridge.receive()
+    assert bridge.data.actuator('hinge').ctrl[0] == 1.0
+    bridge.send_state()
+    assert server.states[-1].joints.qref == [1.0]
