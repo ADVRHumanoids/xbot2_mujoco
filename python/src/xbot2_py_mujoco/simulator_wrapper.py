@@ -16,6 +16,7 @@ from xbot2_py_mujoco.base_velocity_plot import BaseVelocityPlot
 from xbot2_py_mujoco.terrain_scan import TerrainScanner, TerrainScan
 from xbot2_py_mujoco.rgbd import RgbdCameraCfg, RgbdCameraManager, validate_cameras
 from xbot2_py_mujoco.imu import Imu, ImuCfg, ImuSample
+from xbot2_py_mujoco.lidar import Lidar, LidarCfg, LidarScan
 
 
 def MjXbot2Bridge(*args, **kwargs):
@@ -60,6 +61,7 @@ class SimulatorWrapper:
                  terrain_scan_topic: str = '/heightscan',
                  rgbd_cameras: list[RgbdCameraCfg] | None = None,
                  imus: list[ImuCfg] | None = None,
+                 lidars: list[LidarCfg] | None = None,
                  base_velocity_plot_body: str = None,
                  enable_xbot2_bridge: bool = True,
                  bridge_factory: Callable[[mujoco.MjModel, mujoco.MjData], object] = None,
@@ -97,6 +99,10 @@ class SimulatorWrapper:
         self.terrain_scan: TerrainScan | None = None
         self.terrain_scan_visualization = terrain_scan_visualization
         self.terrain_scan_pub = None
+        self.lidars = [Lidar(model, cfg) for cfg in lidars or ()]
+        self.lidar_scans: dict[str, LidarScan] = {}
+        self.lidar_pubs = {}
+        self.lidar_scan_pubs = {}
         self.imus = [Imu(model, cfg) for cfg in imus or ()]
         self.imu_samples: dict[str, ImuSample] = {}
         self.imu_pubs = {}
@@ -200,6 +206,18 @@ class SimulatorWrapper:
                 self.terrain_scan_pub = self.ros_node.create_publisher(
                     PointCloud2, terrain_scan_topic, qos_profile_sensor_data,
                 )
+            if self.lidars:
+                from sensor_msgs.msg import LaserScan, PointCloud2
+                from rclpy.qos import qos_profile_sensor_data
+                for lidar in self.lidars:
+                    qos = 10 if lidar.cfg.reliable else qos_profile_sensor_data
+                    self.lidar_pubs[lidar.cfg.site] = self.ros_node.create_publisher(
+                        PointCloud2, lidar.cfg.topic, qos,
+                    )
+                    if lidar.cfg.scan_topic is not None:
+                        self.lidar_scan_pubs[lidar.cfg.site] = self.ros_node.create_publisher(
+                            LaserScan, lidar.cfg.scan_topic, qos,
+                        )
             # Reliable, as ros_gz_bridge's and the robot's drivers: reliable subscribers
             # (e.g. FAST-LIO's IMU) get them too.
             if self.imus:
@@ -595,6 +613,18 @@ class SimulatorWrapper:
         if self.rgbd_manager is not None:
             self.rgbd_manager.submit(self.data)
 
+        for lidar in self.lidars:
+            scan = lidar.step(self.data)
+            if scan is not None:
+                self.lidar_scans[lidar.cfg.site] = scan
+                publisher = self.lidar_pubs.get(lidar.cfg.site)
+                if publisher is not None:
+                    from xbot2_py_mujoco.lidar_ros import pointcloud_from_scan
+                    publisher.publish(pointcloud_from_scan(scan, lidar.cfg.frame_id))
+                scan_publisher = self.lidar_scan_pubs.get(lidar.cfg.site)
+                if scan_publisher is not None:
+                    from xbot2_py_mujoco.lidar_ros import laserscan_from_scan
+                    scan_publisher.publish(laserscan_from_scan(scan, lidar.cfg))
         for imu in self.imus:
             sample = imu.step(self.data)
             if sample is not None:

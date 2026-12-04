@@ -430,6 +430,38 @@ are in the site frame, and messages use simulation time. The publisher is
 reliable (depth 10) and works independently of the XBot2 bridge. It needs
 `ros=True`; samples are also kept in `SimulatorWrapper.imu_samples`.
 
+# ROS 2 lidar
+
+A `<lidar>` element in the config XML ray traces a spinning lidar from a site
+and publishes it as a `sensor_msgs/msg/PointCloud2` (Hesai layout: `x y z
+intensity ring timestamp`, ring fastest, misses at 0, 0, 0). It needs the
+[`mujoco-lidar`](https://pypi.org/project/mujoco-lidar/) package:
+`pip install mujoco-lidar`, or the `lidar` extra
+of a checkout install (`pip install -e "python[lidar]"`).
+
+```xml
+<lidar site="lidar" elevations_deg="-15 -10 -5 0 5 10 15" rate="10"
+       topic="/lidar_points" horizontal_samples="900" cutoff="50"/>
+```
+
+| Attribute | Default | Meaning |
+|---|---|---|
+| `site` | required | site the rays start from; its frame is the cloud's frame |
+| `elevations_deg` | required | one ring per angle, in [-90, 90] |
+| `rate` | 10 | sweeps per second |
+| `topic`, `frame_id` | `/lidar_points`, the site | cloud topic and frame |
+| `horizontal_samples`, `horizontal_fov_deg`, `start_azimuth_deg` | 900, 360, 0 | columns, clockwise from the start azimuth |
+| `min_range`, `cutoff` | 0.05, 50 | hits outside become misses |
+| `geom_groups`, `exclude_body` | `0 2`, none | what the rays hit |
+| `slices` | 20 | traces per sweep, each at the pose of its time (motion distortion) |
+| `returns` | 1 | copies of each column, as a dual return driver |
+| `backend` | `cpu` | `cpu`, `taichi` or `warp` |
+| `reliable` | `false` | reliable QoS (depth 10) instead of sensor data |
+| `scan_topic` | none | also publish a `LaserScan` of the ring nearest 0° |
+
+Messages use simulation time and are stamped at the sweep start. Latest sweeps
+are also kept in `SimulatorWrapper.lidar_scans`.
+
 # Terrain height scan
 
 The Python simulator supports a local N×M grid of vertical rays for terrain

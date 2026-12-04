@@ -153,7 +153,7 @@ def test_main_wires_terrain_scan_options(monkeypatch, enabled):
       </body>
     </worldbody></mujoco>'''
     monkeypatch.setattr(simulate, 'MjcfGenerator', lambda **kwargs:
-                        SimpleNamespace(q_init={}, rgbd_cameras=['camera-config'], imus=['imu-config'], generate_mjcf_string=lambda: xml))
+                        SimpleNamespace(q_init={}, rgbd_cameras=['camera-config'], imus=['imu-config'], lidars=['lidar-config'], generate_mjcf_string=lambda: xml))
     captured = {}
     closed = []
 
@@ -168,6 +168,7 @@ def test_main_wires_terrain_scan_options(monkeypatch, enabled):
     assert captured['actuator_delay_s'] == 0.025
     assert captured['rgbd_cameras'] == ['camera-config']
     assert captured['imus'] == ['imu-config']
+    assert captured['lidars'] == ['lidar-config']
     assert captured['base_velocity_plot_body'] == 'base'
     if enabled:
         scanner = captured['terrain_scanner']
