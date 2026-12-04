@@ -264,8 +264,11 @@ class MjXbot2Bridge:
         mujoco.mju_mat2Quat(quat_w, self.data.site(site_id).xmat)
         # wxyz to xyzw
         quat_w = np.roll(quat_w, -1)
-        lin_acc_b = self.data.sensordata[acc_id*3:(acc_id+1)*3]
-        ang_vel_b = self.data.sensordata[gyro_id*3:(gyro_id+1)*3]
+        # sensor ids index sensors, not sensordata: use their addresses
+        acc_adr = self.model.sensor_adr[acc_id]
+        gyro_adr = self.model.sensor_adr[gyro_id]
+        lin_acc_b = self.data.sensordata[acc_adr:acc_adr + 3].copy()
+        ang_vel_b = self.data.sensordata[gyro_adr:gyro_adr + 3].copy()
 
         return ImuState(quat_w=quat_w, lin_acc_b=lin_acc_b, ang_vel_b=ang_vel_b)
 
