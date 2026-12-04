@@ -15,6 +15,7 @@ from xbot2_py_mujoco.simulation_control import SimulationControl
 from xbot2_py_mujoco.base_velocity_plot import BaseVelocityPlot
 from xbot2_py_mujoco.terrain_scan import TerrainScanner, TerrainScan
 from xbot2_py_mujoco.rgbd import RgbdCameraCfg, RgbdCameraManager, validate_cameras
+from xbot2_py_mujoco.imu import Imu, ImuCfg, ImuSample
 
 
 def MjXbot2Bridge(*args, **kwargs):
@@ -58,6 +59,7 @@ class SimulatorWrapper:
                  terrain_scan_visualization: bool = True,
                  terrain_scan_topic: str = '/heightscan',
                  rgbd_cameras: list[RgbdCameraCfg] | None = None,
+                 imus: list[ImuCfg] | None = None,
                  base_velocity_plot_body: str = None,
                  enable_xbot2_bridge: bool = True,
                  bridge_factory: Callable[[mujoco.MjModel, mujoco.MjData], object] = None,
@@ -95,6 +97,9 @@ class SimulatorWrapper:
         self.terrain_scan: TerrainScan | None = None
         self.terrain_scan_visualization = terrain_scan_visualization
         self.terrain_scan_pub = None
+        self.imus = [Imu(model, cfg) for cfg in imus or ()]
+        self.imu_samples: dict[str, ImuSample] = {}
+        self.imu_pubs = {}
         self.clock_pub = None
         self.odometry_publisher = None
 
@@ -195,6 +200,14 @@ class SimulatorWrapper:
                 self.terrain_scan_pub = self.ros_node.create_publisher(
                     PointCloud2, terrain_scan_topic, qos_profile_sensor_data,
                 )
+            # Reliable, as ros_gz_bridge's and the robot's drivers: reliable subscribers
+            # (e.g. FAST-LIO's IMU) get them too.
+            if self.imus:
+                from sensor_msgs.msg import Imu as ImuMsg
+                for imu in self.imus:
+                    self.imu_pubs[imu.cfg.topic] = self.ros_node.create_publisher(
+                        ImuMsg, imu.cfg.topic, 10,
+                    )
             if rgbd_cameras:
                 from xbot2_py_mujoco.rgbd_ros import RgbdPublisher
                 self.rgbd_publisher = RgbdPublisher(self.ros_node, rgbd_cameras)
@@ -581,6 +594,15 @@ class SimulatorWrapper:
 
         if self.rgbd_manager is not None:
             self.rgbd_manager.submit(self.data)
+
+        for imu in self.imus:
+            sample = imu.step(self.data)
+            if sample is not None:
+                self.imu_samples[imu.cfg.topic] = sample
+                publisher = self.imu_pubs.get(imu.cfg.topic)
+                if publisher is not None:
+                    from xbot2_py_mujoco.imu_ros import imu_message
+                    publisher.publish(imu_message(sample, imu.cfg))
 
         # send state to bridge at specified decimation
         self.iter_counter += 1

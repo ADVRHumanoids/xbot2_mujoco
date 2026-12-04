@@ -414,6 +414,22 @@ velocity are expressed in the body frame at its origin. Publishing follows
 zero values. ROS environments need `nav_msgs` installed; `ros=False` /
 `--disable-ros` disables odometry publishing.
 
+# ROS 2 IMU
+
+An `<imu>` element in the config XML publishes a `sensor_msgs/msg/Imu` from a
+site that carries both a gyro and an accelerometer (the sites XBot2 already
+reads through the bridge):
+
+```xml
+<imu site="imu" topic="/imu" frame_id="imu_link" rate="200"/>
+```
+
+`topic` defaults to `/imu`, `frame_id` to the site name and `rate` to 200 Hz.
+Orientation is the site in the world, angular velocity and linear acceleration
+are in the site frame, and messages use simulation time. The publisher is
+reliable (depth 10) and works independently of the XBot2 bridge. It needs
+`ros=True`; samples are also kept in `SimulatorWrapper.imu_samples`.
+
 # Terrain height scan
 
 The Python simulator supports a local N×M grid of vertical rays for terrain
