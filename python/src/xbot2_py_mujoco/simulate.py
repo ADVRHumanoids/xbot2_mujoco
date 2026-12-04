@@ -314,6 +314,8 @@ def main():
         srs_cameras_endpoint=args.srs_cameras,
         srs_camera_sizes=srs_camera_sizes,
         srs_camera_names=srs_camera_names,
+        imus=gen.imus,
+        lidars=gen.lidars,
     )
 
     # main simulation loop, which runs until the viewer window is closed (if enabled) or the process is killed

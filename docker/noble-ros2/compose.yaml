@@ -1,3 +1,4 @@
+name: xbot2-mujoco-test-noble
 services:
   dev:
     build: .

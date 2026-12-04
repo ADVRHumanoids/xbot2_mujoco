@@ -15,20 +15,9 @@ from xbot2_py_mujoco.simulation_control import SimulationControl
 from xbot2_py_mujoco.base_velocity_plot import BaseVelocityPlot
 from xbot2_py_mujoco.terrain_scan import TerrainScanner, TerrainScan
 from xbot2_py_mujoco.rgbd import RgbdCameraCfg, RgbdCameraManager, validate_cameras
+from xbot2_py_mujoco.imu import Imu, ImuCfg, ImuSample
+from xbot2_py_mujoco.lidar import Lidar, LidarCfg, LidarScan
 
-
-# The pacing sleep busy-waits its last PACING_SPIN_S seconds
-PACING_SPIN_S = 0.0002
-
-
-def precise_sleep(delay_sec: float, spin_sec: float):
-    """Sleep delay_sec seconds: with time.sleep() until spin_sec before the end, then busy-waiting, as time.sleep() can
-    wake up late by a fraction of a millisecond. A time.sleep() that wakes up later than spin_sec still ends late."""
-    end = time.perf_counter() + delay_sec
-    if delay_sec > spin_sec:
-        time.sleep(delay_sec - spin_sec)
-    while time.perf_counter() < end:
-        pass
 
 def MjXbot2Bridge(*args, **kwargs):
     """Load the default transport only when it is actually selected."""
@@ -44,6 +33,9 @@ class SimulatorWrapper:
     close(). An optional reset() hook is called after initial joint placement
     and on respawn/reset; legacy bridges retain reset_velocity_integrators().
     """
+
+    # Wall time a lagging simulation may recover by running faster than the target RTF.
+    MAX_PACING_LAG = 0.01
 
     def __init__(self, model: mujoco.MjModel,
                  q_init: dict[str, float] = None,
@@ -68,6 +60,8 @@ class SimulatorWrapper:
                  terrain_scan_visualization: bool = True,
                  terrain_scan_topic: str = '/heightscan',
                  rgbd_cameras: list[RgbdCameraCfg] | None = None,
+                 imus: list[ImuCfg] | None = None,
+                 lidars: list[LidarCfg] | None = None,
                  base_velocity_plot_body: str = None,
                  enable_xbot2_bridge: bool = True,
                  bridge_factory: Callable[[mujoco.MjModel, mujoco.MjData], object] = None,
@@ -118,6 +112,13 @@ class SimulatorWrapper:
         self.terrain_scan: TerrainScan | None = None
         self.terrain_scan_visualization = terrain_scan_visualization
         self.terrain_scan_pub = None
+        self.lidars = [Lidar(model, cfg) for cfg in lidars or ()]
+        self.lidar_scans: dict[str, LidarScan] = {}
+        self.lidar_pubs = {}
+        self.lidar_scan_pubs = {}
+        self.imus = [Imu(model, cfg) for cfg in imus or ()]
+        self.imu_samples: dict[str, ImuSample] = {}
+        self.imu_pubs = {}
         self.clock_pub = None
         self.odometry_publisher = None
 
@@ -222,6 +223,26 @@ class SimulatorWrapper:
                 self.terrain_scan_pub = self.ros_node.create_publisher(
                     PointCloud2, terrain_scan_topic, qos_profile_sensor_data,
                 )
+            if self.lidars:
+                from sensor_msgs.msg import LaserScan, PointCloud2
+                from rclpy.qos import qos_profile_sensor_data
+                for lidar in self.lidars:
+                    qos = 10 if lidar.cfg.reliable else qos_profile_sensor_data
+                    self.lidar_pubs[lidar.cfg.site] = self.ros_node.create_publisher(
+                        PointCloud2, lidar.cfg.topic, qos,
+                    )
+                    if lidar.cfg.scan_topic is not None:
+                        self.lidar_scan_pubs[lidar.cfg.site] = self.ros_node.create_publisher(
+                            LaserScan, lidar.cfg.scan_topic, qos,
+                        )
+            # Reliable, as ros_gz_bridge's and the robot's drivers: reliable subscribers
+            # (e.g. FAST-LIO's IMU) get them too.
+            if self.imus:
+                from sensor_msgs.msg import Imu as ImuMsg
+                for imu in self.imus:
+                    self.imu_pubs[imu.cfg.topic] = self.ros_node.create_publisher(
+                        ImuMsg, imu.cfg.topic, 10,
+                    )
             if rgbd_cameras and rgbd_ros:
                 from xbot2_py_mujoco.rgbd_ros import RgbdPublisher
                 self.rgbd_publisher = RgbdPublisher(self.ros_node, rgbd_cameras)
@@ -266,13 +287,6 @@ class SimulatorWrapper:
         self.last_print_wall = self.time_start
         self.last_print_sim = self.data.time
         self.last_sim_time = self.data.time
-        self.sync_error_integral = .0
-        # pacing intervals that took longer than their simulated time, and pacing sleeps that ended more than 0.1 ms
-        # late, reported with the RTF
-        self._overruns = 0
-        self._max_overrun = 0.0
-        self._oversleeps = 0
-        self._max_oversleep = 0.0
 
         # running flag
         self.running = True
@@ -497,11 +511,6 @@ class SimulatorWrapper:
         self._next_viewer_sync_wall = now
         self.last_sync_wall = self.last_print_wall = now
         self.last_sync_sim = self.last_print_sim = self.data.time
-        self.sync_error_integral = 0.0
-        self._overruns = 0
-        self._max_overrun = 0.0
-        self._oversleeps = 0
-        self._max_oversleep = 0.0
 
     def _can_update(self, start_advance=False):
         with self._respawn_lock:
@@ -652,6 +661,27 @@ class SimulatorWrapper:
         if self.rgbd_manager is not None:
             self.rgbd_manager.submit(self.data)
 
+        for lidar in self.lidars:
+            scan = lidar.step(self.data)
+            if scan is not None:
+                self.lidar_scans[lidar.cfg.site] = scan
+                publisher = self.lidar_pubs.get(lidar.cfg.site)
+                if publisher is not None:
+                    from xbot2_py_mujoco.lidar_ros import pointcloud_from_scan
+                    publisher.publish(pointcloud_from_scan(scan, lidar.cfg.frame_id))
+                scan_publisher = self.lidar_scan_pubs.get(lidar.cfg.site)
+                if scan_publisher is not None:
+                    from xbot2_py_mujoco.lidar_ros import laserscan_from_scan
+                    scan_publisher.publish(laserscan_from_scan(scan, lidar.cfg))
+        for imu in self.imus:
+            sample = imu.step(self.data)
+            if sample is not None:
+                self.imu_samples[imu.cfg.topic] = sample
+                publisher = self.imu_pubs.get(imu.cfg.topic)
+                if publisher is not None:
+                    from xbot2_py_mujoco.imu_ros import imu_message
+                    publisher.publish(imu_message(sample, imu.cfg))
+
         # send state to bridge at specified decimation
         self.iter_counter += 1
         if (self.terrain_scanner is not None
@@ -673,55 +703,26 @@ class SimulatorWrapper:
         # sync viewer at given fps
         self._sync_viewer()
 
-        # sync to target RTF at specified interval
+        # Sleep until the wall time at which the current sim time is due. The
+        # next sync point is that due time, so sleep overshoot is recovered,
+        # but a simulation that fell behind recovers at most MAX_PACING_LAG.
         now = time.perf_counter()
         if self.enable_pacing and now - self.last_sync_wall >= self.sync_interval:
-            wall_delta = now - self.last_sync_wall
-            sim_delta = self.data.time - self.last_sync_sim
-            sync_time = sim_delta/self.target_rtf - wall_delta + self.sync_error_integral
-            # An overrun is an interval that took longer than its simulated time; sync_time can also be negative
-            # without one, from the correction term alone
-            overrun = wall_delta - sim_delta/self.target_rtf
-            if overrun > 0:
-                self._overruns += 1
-                self._max_overrun = max(self._max_overrun, overrun)
-            if sync_time > 0:
-                t0 = time.perf_counter()
-                precise_sleep(sync_time, PACING_SPIN_S)
-                oversleep = time.perf_counter() - t0 - sync_time
-                if oversleep > 0.0001:
-                    self._oversleeps += 1
-                    self._max_oversleep = max(self._max_oversleep, oversleep)
-
-            # Mark the sync point after sleeping. If we kept the pre-sleep
-            # timestamp, the next cycle would count this sleep again and skip
-            # throttling, producing an RTF above the target.
-            self.last_sync_wall = time.perf_counter()
+            due = (self.last_sync_wall +
+                   (self.data.time - self.last_sync_sim) / self.target_rtf)
+            if due > now:
+                time.sleep(due - now)
+            self.last_sync_wall = max(due, time.perf_counter() - self.MAX_PACING_LAG)
             self.last_sync_sim = self.data.time
 
         # print RTF at specified interval
         now = time.perf_counter()
 
         if now - self.last_print_wall >= self.rtf_print_interval:
-            # 
             wall_delta = now - self.last_print_wall
             sim_delta = self.data.time - self.last_print_sim
-
-            # closed loop rtf correction
-            sync_error = sim_delta/self.target_rtf - wall_delta
-            self.sync_error_integral += 0.5*sync_error * (self.model.opt.timestep / self.rtf_print_interval) 
-            # clamp integral to avoid windup
-            self.sync_error_integral = max(min(self.sync_error_integral, 0.1), -0.1)
-
-            # print rtf
             rtf = sim_delta / wall_delta if wall_delta > 0 else 0.0
-            print(f'RTF: {rtf:.3f} (Sync error: {1000*sync_error: .3f} ms, Correction: {1000*self.sync_error_integral: .3f} ms, '
-                  f'Overruns: {self._overruns}, max {1000*self._max_overrun: .3f} ms, '
-                  f'Oversleeps: {self._oversleeps}, max {1000*self._max_oversleep: .3f} ms)')
-            self._overruns = 0
-            self._max_overrun = 0.0
-            self._oversleeps = 0
-            self._max_oversleep = 0.0
+            print(f'RTF: {rtf:.3f} (target {self.target_rtf:g})')
             self.last_print_wall = now
             self.last_print_sim = self.data.time
             

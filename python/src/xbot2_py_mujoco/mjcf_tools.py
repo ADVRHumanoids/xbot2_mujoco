@@ -1,15 +1,24 @@
 import os 
 import shutil
 try:
-    from ament_index_python.packages import get_package_share_directory
-except ImportError: # without ROS 2: only package:// URIs need it
+    from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
+except ImportError: # without ROS 2: only package:// URIs need it, and none can be found
     get_package_share_directory = None
+
+    class PackageNotFoundError(KeyError):
+        pass
 from lxml import etree
 from copy import deepcopy
 from pathlib import Path
 
 import mujoco
 from xbot2_py_mujoco.rgbd import RgbdCameraCfg, validate_cameras
+from xbot2_py_mujoco.imu import ImuCfg, validate_imus
+from xbot2_py_mujoco.lidar import LidarCfg, validate_lidars
+
+# Mesh formats MuJoCo loads
+MESH_FORMATS = ('.stl', '.obj', '.msh')
+
 
 class MjcfGenerator:
     
@@ -31,6 +40,8 @@ class MjcfGenerator:
         # 
         self.q_init : dict[str, float] = {}
         self.rgbd_cameras: list[RgbdCameraCfg] = []
+        self.imus: list[ImuCfg] = []
+        self.lidars: list[LidarCfg] = []
 
         # create directories
         shutil.rmtree(self.mj_xml_dir, ignore_errors=True)
@@ -82,7 +93,8 @@ class MjcfGenerator:
         if isinstance(xml_str, Path):
             source_dir = xml_str.parent.resolve()
             xml_str = xml_str.read_text()
-        mj_opt_tree = etree.fromstring(xml_str)
+        # lxml requires bytes when XML includes an encoding declaration.
+        mj_opt_tree = etree.fromstring(xml_str.encode('utf-8'))
         etree.strip_tags(mj_opt_tree, etree.Comment)
         if source_dir is not None:
             for asset in mj_opt_tree.xpath('//asset//*[@file]'):
@@ -105,8 +117,11 @@ class MjcfGenerator:
     def generate_mjcf_string(self):
         self._finalize_xml()
         mjcf_str = etree.tostring(self.mj_xml_tree).decode()
-        if self.rgbd_cameras:
-            validate_cameras(mujoco.MjModel.from_xml_string(mjcf_str), self.rgbd_cameras)
+        if self.rgbd_cameras or self.imus or self.lidars:
+            model = mujoco.MjModel.from_xml_string(mjcf_str)
+            validate_cameras(model, self.rgbd_cameras)
+            validate_imus(model, self.imus)
+            validate_lidars(model, self.lidars)
         with open(self.mj_xml_path, 'w') as f:
             print(f'[MjcfGenerator] writing final mjcf to {self.mj_xml_path}')
             f.write(mjcf_str)
@@ -131,12 +146,69 @@ class MjcfGenerator:
         return model, data
 
 
+    @staticmethod
+    def _uri_to_path(uri):
+        """Filesystem path of a package://, file:// or plain path URI."""
+        if uri.startswith('package://'):
+            if get_package_share_directory is None:
+                raise PackageNotFoundError(f'Resolving {uri} needs ament_index_python (ROS 2)')
+            pkg_name, relative_path = uri[len('package://'):].split('/', 1)
+            return os.path.join(get_package_share_directory(pkg_name), relative_path)
+        if uri.startswith('file://'):
+            return uri[len('file://'):]
+        return uri
+
+
+    @staticmethod
+    def _replace_unsupported_meshes(tree):
+        """Use a same-name sibling MuJoCo loads (e.g. a .dae's .stl), else drop the visual or
+        collision."""
+        for mesh in tree.xpath('//visual/geometry/mesh[@filename] | //collision/geometry/mesh[@filename]'):
+            uri = mesh.get('filename')
+            stem, ext = os.path.splitext(uri)
+            if ext.lower() in MESH_FORMATS:
+                continue
+            sibling = None
+            for candidate in MESH_FORMATS:
+                try:
+                    found = os.path.isfile(MjcfGenerator._uri_to_path(stem + candidate))
+                except PackageNotFoundError:
+                    found = False
+                if found:
+                    sibling = stem + candidate
+                    break
+            if sibling is not None:
+                mesh.set('filename', sibling)
+                continue
+            element = mesh.getparent().getparent()  # <visual> or <collision>
+            print(f'[MjcfGenerator] warning: MuJoCo cannot load mesh {uri}, dropping its <{element.tag}>')
+            element.getparent().remove(element)
+
+
+    @staticmethod
+    def _drop_degenerate_primitives(tree):
+        """Drop the visual or collision of a zero-size primitive (e.g. a <sphere radius="0"/>
+        placeholder)."""
+        for shape in tree.xpath('//visual/geometry/*[self::box or self::cylinder or self::sphere]'
+                                ' | //collision/geometry/*[self::box or self::cylinder or self::sphere]'):
+            values = [float(v) for a in ('size', 'radius', 'length') for v in shape.get(a, '1').split()]
+            if min(values) > 0:
+                continue
+            element = shape.getparent().getparent()  # <visual> or <collision>
+            link = element.getparent()
+            print(f'[MjcfGenerator] warning: zero-size <{shape.tag}> in link {link.get("name")}, '
+                  f'dropping its <{element.tag}>')
+            link.remove(element)
+
+
     def _preprocess_urdf(XML):
         # lxml requires bytes when XML includes an encoding declaration.
         if isinstance(XML, str):
             XML = XML.encode("utf-8")
         tree = etree.fromstring(XML)
         etree.strip_tags(tree, etree.Comment)
+        MjcfGenerator._replace_unsupported_meshes(tree)
+        MjcfGenerator._drop_degenerate_primitives(tree)
         robot = tree.xpath('/robot')[0]
         mujoco = etree.Element("mujoco")
         compiler = etree.Element("compiler")
@@ -156,11 +228,7 @@ class MjcfGenerator:
         assets = tree.xpath('//mesh[@filename] | //texture[@filename]')
         for seq_id, asset in enumerate(assets):
             uri = asset.get('filename')
-            if uri.startswith('package://'):
-                if get_package_share_directory is None:
-                    raise ImportError(f'Resolving {uri} needs ament_index_python (ROS 2)')
-                pkg_name, relative_path = uri[len('package://'):].split('/', 1)
-                uri = os.path.join(get_package_share_directory(pkg_name), relative_path)
+            uri = MjcfGenerator._uri_to_path(uri)
 
             if not os.path.isfile(uri):
                 raise FileNotFoundError(f'Asset not found: {uri}')
@@ -308,6 +376,12 @@ class MjcfGenerator:
         self.rgbd_cameras.extend(cameras)
         for element in elements:
             mujoco_root.remove(element)
+
+        for tag, cls, configs in (('imu', ImuCfg, self.imus), ('lidar', LidarCfg, self.lidars)):
+            elements = mujoco_root.findall(tag)
+            configs.extend(cls.from_xml(element) for element in elements)
+            for element in elements:
+                mujoco_root.remove(element)
         
         
         

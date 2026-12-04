@@ -127,6 +127,88 @@ def test_resolve_assets_ignores_gazebo_plugin_libraries(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize('as_path', [False, True])
+def test_merge_xml_accepts_encoding_declaration(gen, tmp_path, as_path):
+    xml = ('<?xml version="1.0" encoding="utf-8"?>'
+           '<mujoco><default><default class="decl_cls"/></default></mujoco>')
+    if as_path:
+        path = tmp_path / 'extra.xml'
+        path.write_text(xml)
+        xml = path
+    gen.merge_xml(xml)
+    assert gen.mj_xml_tree.xpath('//default[@class="decl_cls"]')
+
+
+def _urdf_with(geometry, kind='visual'):
+    return etree.fromstring(
+        f'<robot><link name="l"><{kind}><geometry>{geometry}</geometry></{kind}></link></robot>')
+
+
+def test_uri_to_path(monkeypatch):
+    monkeypatch.setattr('xbot2_py_mujoco.mjcf_tools.get_package_share_directory',
+                        lambda pkg: f'/share/{pkg}')
+    to_path = MjcfGenerator._uri_to_path
+    assert to_path('package://pkg/meshes/a.stl') == '/share/pkg/meshes/a.stl'
+    assert to_path('file:///tmp/a.stl') == '/tmp/a.stl'
+    assert to_path('/tmp/a.stl') == '/tmp/a.stl'
+
+
+@pytest.mark.parametrize('sibling', ['.stl', '.obj', '.msh'])
+def test_unsupported_mesh_uses_sibling(tmp_path, sibling):
+    (tmp_path / ('a' + sibling)).write_bytes(b'')
+    tree = _urdf_with(f'<mesh filename="{tmp_path}/a.dae"/>')
+    MjcfGenerator._replace_unsupported_meshes(tree)
+    assert tree.find('.//mesh').get('filename') == f'{tmp_path}/a{sibling}'
+
+
+def test_unsupported_mesh_without_sibling_drops_element(tmp_path):
+    tree = _urdf_with(f'<mesh filename="{tmp_path}/a.dae"/>', kind='collision')
+    MjcfGenerator._replace_unsupported_meshes(tree)
+    assert tree.find('.//collision') is None
+    assert tree.find('link') is not None
+
+
+def test_unsupported_mesh_unknown_package_drops_element():
+    tree = _urdf_with('<mesh filename="package://no_such_pkg_xyz/a.dae"/>')
+    MjcfGenerator._replace_unsupported_meshes(tree)
+    assert tree.find('.//visual') is None
+
+
+def test_supported_mesh_is_kept(tmp_path):
+    tree = _urdf_with(f'<mesh filename="{tmp_path}/A.STL"/>')
+    MjcfGenerator._replace_unsupported_meshes(tree)
+    assert tree.find('.//mesh').get('filename') == f'{tmp_path}/A.STL'
+
+
+@pytest.mark.parametrize('geometry', [
+    '<sphere radius="0"/>', '<box size="1 0 1"/>', '<cylinder radius="1" length="0"/>',
+])
+def test_degenerate_primitive_drops_element(geometry):
+    tree = _urdf_with(geometry)
+    MjcfGenerator._drop_degenerate_primitives(tree)
+    assert tree.find('.//visual') is None
+
+
+@pytest.mark.parametrize('geometry', [
+    '<sphere radius="0.1"/>', '<box size="1 2 3"/>', '<cylinder radius="1" length="2"/>',
+])
+def test_regular_primitive_is_kept(geometry):
+    tree = _urdf_with(geometry)
+    MjcfGenerator._drop_degenerate_primitives(tree)
+    assert tree.find('.//visual') is not None
+
+
+def test_preprocess_urdf_applies_cleanups(tmp_path):
+    urdf = ('<robot name="r"><link name="l">'
+            f'<visual><geometry><mesh filename="{tmp_path}/a.dae"/></geometry></visual>'
+            '<collision><geometry><sphere radius="0"/></geometry></collision>'
+            '<collision><geometry><sphere radius="1"/></geometry></collision>'
+            '</link></robot>')
+    tree = etree.fromstring(MjcfGenerator._preprocess_urdf(urdf).encode())
+    assert tree.find('link/visual') is None
+    assert len(tree.findall('link/collision')) == 1
+
+
 def test_generator_constructs(gen):
     assert gen is not None
     assert gen.mj_xml_tree is not None
@@ -450,3 +532,53 @@ gen.generate_mjcf_string()
     import subprocess, sys
     result = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# Meshes MuJoCo cannot load, file:// URIs
+# ---------------------------------------------------------------------------
+
+def _mesh_urdf(visual_uri, collision_uri):
+    return f'''<robot name="r">
+      <link name="base">
+        <inertial><mass value="1"/><inertia ixx="1" iyy="1" izz="1" ixy="0" ixz="0" iyz="0"/></inertial>
+        <visual><geometry><mesh filename="{visual_uri}"/></geometry></visual>
+        <collision><geometry><mesh filename="{collision_uri}"/></geometry></collision>
+      </link>
+    </robot>'''
+
+
+@pytest.fixture
+def box_obj(tmp_path):
+    """A unit box OBJ, and a .dae beside it with the same stem."""
+    obj = tmp_path / 'box.obj'
+    vertices = [f'v {x} {y} {z}' for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    faces = ['f 1 2 4 3', 'f 5 7 8 6', 'f 1 5 6 2', 'f 3 4 8 7', 'f 1 3 7 5', 'f 2 6 8 4']
+    obj.write_text('\n'.join(vertices + faces) + '\n')
+    (tmp_path / 'box.dae').write_text('<COLLADA/>')
+    return obj
+
+
+def test_dae_with_loadable_sibling_uses_it(box_obj, tmp_path):
+    dae = box_obj.with_suffix('.dae')
+    gen = MjcfGenerator(name='mesh_sibling', urdf_str=_mesh_urdf(f'file://{dae}', f'file://{dae}'),
+                        output_dir=str(tmp_path / 'out'))
+    model = mujoco.MjModel.from_xml_string(gen.generate_mjcf_string())
+    assert model.nmesh == 2 and model.ngeom == 2
+
+
+def test_mesh_without_loadable_sibling_drops_its_element(box_obj, tmp_path):
+    lonely = tmp_path / 'lonely.dae'
+    lonely.write_text('<COLLADA/>')
+    gen = MjcfGenerator(name='mesh_dropped', urdf_str=_mesh_urdf(f'file://{lonely}', str(box_obj)),
+                        output_dir=str(tmp_path / 'out'))
+    model = mujoco.MjModel.from_xml_string(gen.generate_mjcf_string())
+    assert model.ngeom == 1  # the collision box only
+
+
+def test_zero_size_primitive_drops_its_element(box_obj, tmp_path):
+    urdf = _mesh_urdf(str(box_obj), str(box_obj)).replace(
+        '</link>', '<collision><geometry><sphere radius="0"/></geometry></collision></link>')
+    gen = MjcfGenerator(name='degenerate', urdf_str=urdf, output_dir=str(tmp_path / 'out'))
+    model = mujoco.MjModel.from_xml_string(gen.generate_mjcf_string())
+    assert model.ngeom == 2  # the two meshes only

@@ -41,7 +41,8 @@ def test_main_dumps_the_model_when_asked(monkeypatch, tmp_path):
     monkeypatch.setattr(simulate, 'parse_args', lambda: args)
     monkeypatch.setattr(simulate, '_read_or_run', lambda *args: '<robot/>')
     monkeypatch.setattr(simulate, 'MjcfGenerator', lambda **kwargs:
-                        SimpleNamespace(q_init={}, rgbd_cameras=[], generate_mjcf_string=lambda: XML))
+                        SimpleNamespace(q_init={}, rgbd_cameras=[], imus=[], lidars=[],
+                                        generate_mjcf_string=lambda: XML))
     monkeypatch.setattr(simulate, 'SimulatorWrapper', lambda **kwargs:
                         SimpleNamespace(running=False, close=lambda: None))
     simulate.main()
