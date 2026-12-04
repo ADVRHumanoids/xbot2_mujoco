@@ -127,6 +127,18 @@ def test_resolve_assets_ignores_gazebo_plugin_libraries(tmp_path):
     assert not list(tmp_path.iterdir())
 
 
+@pytest.mark.parametrize('as_path', [False, True])
+def test_merge_xml_accepts_encoding_declaration(gen, tmp_path, as_path):
+    xml = ('<?xml version="1.0" encoding="utf-8"?>'
+           '<mujoco><default><default class="decl_cls"/></default></mujoco>')
+    if as_path:
+        path = tmp_path / 'extra.xml'
+        path.write_text(xml)
+        xml = path
+    gen.merge_xml(xml)
+    assert gen.mj_xml_tree.xpath('//default[@class="decl_cls"]')
+
+
 def test_generator_constructs(gen):
     assert gen is not None
     assert gen.mj_xml_tree is not None

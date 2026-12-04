@@ -65,7 +65,8 @@ class MjcfGenerator:
         if isinstance(xml_str, Path):
             source_dir = xml_str.parent.resolve()
             xml_str = xml_str.read_text()
-        mj_opt_tree = etree.fromstring(xml_str)
+        # lxml requires bytes when XML includes an encoding declaration.
+        mj_opt_tree = etree.fromstring(xml_str.encode('utf-8'))
         etree.strip_tags(mj_opt_tree, etree.Comment)
         if source_dir is not None:
             for asset in mj_opt_tree.xpath('//asset//*[@file]'):
